@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- モジカメのロゴ（Issue #73）: 藍の地に、白いレシート（下はぎざぎざ）と、黄色いカメラの読み取り枠、右下に構造（JSON）の { } の札。この app で描いた -->
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="#3b5bdb"/>
+  <path d="M352 236 H672 V744 L632 784 L592 744 L552 784 L512 744 L472 784 L432 744 L392 784 L352 744 Z" fill="#ffffff"/>
+  <rect x="404" y="300" width="216" height="34" rx="17" fill="#3b5bdb"/>
+  <rect x="404" y="384" width="140" height="24" rx="12" fill="#adb9f2"/>
+  <rect x="570" y="384" width="50" height="24" rx="12" fill="#adb9f2"/>
+  <rect x="404" y="444" width="120" height="24" rx="12" fill="#adb9f2"/>
+  <rect x="570" y="444" width="50" height="24" rx="12" fill="#adb9f2"/>
+  <rect x="404" y="504" width="160" height="24" rx="12" fill="#adb9f2"/>
+  <rect x="570" y="504" width="50" height="24" rx="12" fill="#adb9f2"/>
+  <rect x="404" y="590" width="216" height="30" rx="15" fill="#3b5bdb"/>
+  <g fill="none" stroke="#fcc419" stroke-width="44" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M220 330 V220 H330"/>
+    <path d="M694 220 H804 V330"/>
+    <path d="M220 694 V804 H330"/>
+  </g>
+  <circle cx="752" cy="752" r="150" fill="#fcc419" stroke="#3b5bdb" stroke-width="24"/>
+  <g fill="none" stroke="#2b3a8f" stroke-width="30" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M712 676 C676 676 690 742 664 752 C690 762 676 828 712 828"/>
+    <path d="M792 676 C828 676 814 742 840 752 C814 762 828 828 792 828"/>
+  </g>
+</svg>

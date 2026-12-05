@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<!-- 通信先は Anthropic の API と、このページを配った同じ住所だけ（同じ住所は「最新か確かめる」で自分の sw.js を読むため）。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.anthropic.com; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#3b5bdb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="モジカメ">
+<meta name="referrer" content="no-referrer">
+<title>モジカメ</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<!-- iPhone のホーム画面のアイコンは PNG しか使わないので、app.js が icon.svg から PNG を描いて、ここを差し替える -->
+<link rel="apple-touch-icon" id="touchIcon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="main">
+    <!-- よみとる: 写真を撮る・読み込む → 種類を選ぶ → 読み取る -->
+    <section id="readView" class="view" data-screen="moji.read">
+      <h1 class="appName"><img src="icon.svg" alt="" width="28" height="28"> モジカメ <small>写真の文字を、表にして残す</small></h1>
+      <div class="tray" id="tray" aria-label="読み取る写真"></div>
+      <div class="row pickRow">
+        <button type="button" id="camBtn" class="big">📷 撮る</button>
+        <button type="button" id="fileBtn" class="big">🖼️ 読み込む</button>
+      </div>
+      <p class="note" id="trayNote"></p>
+      <h2>何の写真？</h2>
+      <div class="chips" id="kindChips" role="radiogroup" aria-label="写真の種類"></div>
+      <details class="wishBox">
+        <summary>✏️ とくにほしい情報（書かなくてよい）</summary>
+        <textarea id="wish" rows="2" maxlength="1000" placeholder="例: アレルゲンだけ／税込の値段" aria-label="とくにほしい情報"></textarea>
+      </details>
+      <button type="button" id="readBtn" class="primary wide">🔎 読み取る</button>
+      <p id="readMsg" class="note" role="status"></p>
+      <p id="readErr" class="error" role="alert"></p>
+      <p class="note" id="keyHint" hidden>🔑 先に ⚙️ 設定で Claude の API キーを入れてください。</p>
+    </section>
+
+    <!-- きろく: 一覧と、1 つの記録（原画像と読み取った中身を並べる） -->
+    <section id="listView" class="view" data-screen="moji.list" hidden>
+      <div id="listBox">
+        <div class="row">
+          <input type="search" id="search" placeholder="🔎 キーワード" aria-label="キーワードで探す">
+          <select id="sort" aria-label="並べ方">
+            <option value="new">読み取った順（新しい）</option>
+            <option value="old">読み取った順（古い）</option>
+            <option value="date">写真の日付の順</option>
+          </select>
+        </div>
+        <div class="chips" id="filterChips" aria-label="種類でしぼる"></div>
+        <ul id="recList" class="recList"></ul>
+        <div class="row exportAll">
+          <button type="button" id="allJson">📤 全部を JSON</button>
+          <button type="button" id="allCsv">📤 全部を CSV</button>
+        </div>
+        <p id="listMsg" class="note"></p>
+      </div>
+
+      <div id="detail" hidden>
+        <div class="row detailTop">
+          <button type="button" id="back">◀ 一覧</button>
+          <span class="spacer"></span>
+          <button type="button" id="delRec" class="danger" aria-label="この記録を消す">🗑️</button>
+        </div>
+        <div class="split">
+          <div class="photos" id="photos" aria-label="元の写真（押すと大きく出る）"></div>
+          <div class="result">
+            <div class="chips" id="modeChips" role="tablist" aria-label="見せ方"></div>
+            <div id="resultBody"></div>
+            <h3>📝 自分のメモ</h3>
+            <textarea id="memo" rows="2" maxlength="2000" placeholder="あとで探すための言葉など（AI には送らない）" aria-label="自分のメモ"></textarea>
+            <h3>📤 書き出す・写す</h3>
+            <div class="row">
+              <button type="button" id="outJson">JSON</button>
+              <button type="button" id="outCsv">CSV</button>
+              <button type="button" id="outText">テキスト</button>
+              <button type="button" id="copyText">📋 写す</button>
+            </div>
+            <h3>🔁 読み直す</h3>
+            <div class="row">
+              <select id="redoKind" aria-label="読み直すときの種類"></select>
+              <button type="button" id="redo">同じ写真で読み直す</button>
+            </div>
+            <p id="detailMsg" class="note" role="status"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 設定 -->
+    <section id="settingsView" class="view" data-screen="moji.settings" hidden>
+      <h2>🔑 API キー</h2>
+      <div class="row">
+        <input type="password" id="apiKey" autocomplete="off" placeholder="sk-ant-…" aria-label="Claude の API キー">
+        <button type="button" id="saveKey">保存</button>
+        <button type="button" id="clearKey" class="danger">消す</button>
+      </div>
+      <p class="note">キーはこの端末のブラウザの中にだけ置きます。送り先は Anthropic の API だけです。</p>
+      <h2>🤖 モデル</h2>
+      <select id="model" aria-label="モデル"></select>
+      <input type="text" id="modelOther" placeholder="モデルの名前（英数字と - . _）" aria-label="その他のモデルの名前" hidden>
+      <h2>💰 使った額（概算）</h2>
+      <p id="spendNow" class="note"></p>
+      <div class="row verRow">
+        <span>🏷️ <b id="verNow"></b></span>
+        <button type="button" id="checkVer">🔄 最新か確かめる</button>
+      </div>
+      <p id="verMsg" class="note"></p>
+      <p class="note">AI に送るのは、「🔎 読み取る」を押したときの写真（長い辺 1568px に小さくしたもの）と、選んだ種類・「とくにほしい情報」だけです。写真・読み取った中身・メモは、この端末の中にだけ置きます。レシートにはカードの番号などが写ることがあります。送る前に写真を確かめてください。</p>
+      <button type="button" id="resetAll" class="danger resetRow">全部消して初期化する</button>
+    </section>
+  </main>
+
+  <nav class="tabs" data-screen="moji.tabs">
+    <button type="button" data-tab="read" class="on" aria-label="よみとる"><span class="tabIcon" aria-hidden="true">📷</span><span class="tabName">よみとる</span></button>
+    <button type="button" data-tab="list" aria-label="きろく"><span class="tabIcon" aria-hidden="true">🗂️</span><span class="tabName">きろく</span></button>
+    <button type="button" data-tab="settings" aria-label="設定"><span class="tabIcon" aria-hidden="true">⚙️</span><span class="tabName">設定</span></button>
+  </nav>
+
+  <input type="file" id="camInput" accept="image/*" capture="environment" hidden>
+  <input type="file" id="fileInput" accept="image/*" multiple hidden>
+
+  <!-- 写真を大きく見る（指で広げて読める） -->
+  <div id="viewer" class="viewer" hidden>
+    <div class="viewerImg"><img id="viewerImg" alt="元の写真"></div>
+    <button type="button" id="viewerClose">閉じる</button>
+  </div>
+
+  <script src="core.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

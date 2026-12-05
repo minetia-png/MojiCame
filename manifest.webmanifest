@@ -1,0 +1,16 @@
+{
+  "name": "モジカメ（写真の文字を表にする）",
+  "short_name": "モジカメ",
+  "description": "レシート・メニュー・看板・成分表示などの写真を Claude に読み取ってもらい、商品名・値段・消費税・ポイント・住所・原材料などを表にして残す app。記録はこの端末にだけ置く",
+  "lang": "ja",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f5f7ff",
+  "theme_color": "#3b5bdb",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icon-maskable.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

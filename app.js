@@ -1,0 +1,552 @@
+// モジカメ（Issue #73）の画面。決まりは core.js（window.CL_MOJI）。
+// 設定（API キーを含む）・写真・読み取った記録は、この端末のブラウザの IndexedDB（crypto_lab_mojicame）にだけ置く。
+// AI へはこのブラウザから Anthropic の API へ直接送る（「🔎 読み取る」「読み直す」を押したときだけ）。
+// IndexedDB・写真の縮め方・最新か確かめる・iPhone のアイコンは、たびすけ（travel/app.js）を元にした（2026-12-05）。
+"use strict";
+(function () {
+  const C = window.CL_MOJI;
+  const $ = (id) => document.getElementById(id);
+  const esc = C.esc;
+
+  // ---- IndexedDB（kv・photos・records）。開けないときは開いている間だけ覚える ----
+  const DB_NAME = "crypto_lab_mojicame";
+  const STORES = ["kv", "photos", "records"];
+  const mem = Object.fromEntries(STORES.map((s) => [s, new Map()]));
+  let dbp = null, memOnly = false;
+  function db() {
+    if (!dbp) {
+      dbp = new Promise((resolve, reject) => {
+        if (!window.indexedDB) { reject(new Error("IndexedDB がありません")); return; }
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          if (!d.objectStoreNames.contains("kv")) d.createObjectStore("kv");
+          for (const s of STORES.slice(1)) if (!d.objectStoreNames.contains(s)) d.createObjectStore(s, { keyPath: "id" });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => reject(new Error("IndexedDB が開けません（ほかのタブが使っています）"));
+        // iPhone の Safari で open の返事が来ないことがある（ゲーム工房 #38）。4 秒で見切る
+        setTimeout(() => reject(new Error("IndexedDB の返事がありません")), 4000);
+      }).catch((e) => { memOnly = true; throw e; });
+    }
+    return dbp;
+  }
+  async function tx(store, mode, fn) {
+    let d;
+    try { d = await db(); } catch (e) { return undefined; }
+    return new Promise((resolve, reject) => {
+      const t = d.transaction(store, mode);
+      const r = fn(t.objectStore(store));
+      t.oncomplete = () => resolve(r && "result" in r ? r.result : undefined);
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error);
+    });
+  }
+  const keyOf = (store, v, k) => (store === "kv" ? k : v.id);
+  async function put(store, v, k) {
+    mem[store].set(keyOf(store, v, k), v);
+    await tx(store, "readwrite", (s) => (store === "kv" ? s.put(v, k) : s.put(v)));
+  }
+  async function get(store, k) {
+    const v = await tx(store, "readonly", (s) => s.get(k));
+    return memOnly ? mem[store].get(k) : v;
+  }
+  async function del(store, k) {
+    mem[store].delete(k);
+    await tx(store, "readwrite", (s) => s.delete(k));
+  }
+  async function all(store) {
+    const v = await tx(store, "readonly", (s) => s.getAll());
+    return memOnly ? [...mem[store].values()] : v || [];
+  }
+
+  // ---- 状態 ----
+  let settings = { apiKey: "", model: C.DEFAULT_MODEL };
+  let spend = { usd: 0, calls: 0 };
+  let records = [];
+  let staged = [];         // よみとるの写真（まだ記録にしていない）: { id, blob, url }
+  let busy = false;
+  const ui = { tab: "read", kind: "auto", q: "", sort: "new", filter: "all", open: null, mode: "struct" };
+
+  // ---- 写真 ----
+  const urlCache = new Map();
+  async function photoUrl(id) {
+    if (urlCache.has(id)) return urlCache.get(id);
+    const p = await get("photos", id);
+    if (!p || !p.blob) return "";
+    const u = URL.createObjectURL(p.blob);
+    urlCache.set(id, u);
+    return u;
+  }
+  async function loadBitmap(blob) {
+    if (window.createImageBitmap) {
+      try { return await createImageBitmap(blob, { imageOrientation: "from-image" }); } catch (e) { /* 下の形で */ }
+    }
+    return new Promise((resolve, reject) => {
+      const u = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => { resolve(img); setTimeout(() => URL.revokeObjectURL(u), 1000); };
+      img.onerror = () => { URL.revokeObjectURL(u); reject(new Error("写真が読めませんでした（HEIC などはブラウザによって読めません）")); };
+      img.src = u;
+    });
+  }
+  /** 長い辺を max px にした JPEG。EXIF の向きはブラウザが直して描く（写真の位置などの EXIF は付かない）。 */
+  async function resize(blob, max, quality) {
+    const img = await loadBitmap(blob);
+    const w0 = img.width, h0 = img.height;
+    const k = Math.min(1, max / Math.max(w0, h0));
+    const w = Math.max(1, Math.round(w0 * k)), h = Math.max(1, Math.round(h0 * k));
+    const cv = document.createElement("canvas");
+    cv.width = w; cv.height = h;
+    const g = cv.getContext("2d");
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, w, h);
+    g.drawImage(img, 0, 0, w, h);
+    if (img.close) img.close();
+    return new Promise((resolve, reject) => cv.toBlob((b) => (b ? resolve(b) : reject(new Error("写真を小さくできませんでした"))), "image/jpeg", quality));
+  }
+  function blobToBase64(b) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(b);
+    });
+  }
+
+  // ---- AI に送る ----
+  async function callAi(o) {
+    const r = C.buildRequest(settings, o);
+    let res;
+    try {
+      res = await fetch(r.url, { method: "POST", headers: r.headers, body: JSON.stringify(r.body), credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
+    } catch (e) {
+      throw new Error("AI に届きませんでした。ネットにつながっていないか、このページを配ったサイトの決まり（CSP）が Anthropic への通信を許していません: " + e.message);
+    }
+    const v = await res.json().catch(() => ({}));
+    if (res.ok && v.usage) {
+      spend = { usd: spend.usd + C.costOf(r.body.model, v.usage), calls: spend.calls + 1 };
+      await put("kv", spend, "spend");
+    }
+    if (!res.ok) throw new Error("AI の返事がエラーでした（" + res.status + "）: " + ((v.error && v.error.message) || "（説明なし）"));
+    const rep = C.readReply(v);
+    if (rep.cut) throw new Error("AI の返事が長すぎて途中で切れました。写真を分けて読み取るか、「とくにほしい情報」でしぼってください");
+    if (!rep.text.trim()) throw new Error("AI の返事に文がありませんでした");
+    return rep.text;
+  }
+  /** 写真（blob の並び）を読み取って、そろえた結果を返す。 */
+  async function readPhotos(blobs, kind, wish) {
+    if (!settings.apiKey) throw new Error("🔑 先に ⚙️ 設定で API キーを入れてください");
+    const images = [];
+    for (const b of blobs) images.push({ media: "image/jpeg", data: await blobToBase64(await resize(b, C.IMAGE_SIDE, 0.85)) });
+    const text = await callAi({ system: C.SYSTEM, maxTokens: C.MAX_TOKENS, messages: [{ role: "user", content: C.readContent(images, kind, wish) }] });
+    return C.parseReply(text);
+  }
+
+  // ---- タブ ----
+  function show(tab) {
+    ui.tab = tab;
+    for (const b of document.querySelectorAll(".tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
+    $("readView").hidden = tab !== "read";
+    $("listView").hidden = tab !== "list";
+    $("settingsView").hidden = tab !== "settings";
+    if (tab === "read") renderRead();
+    if (tab === "list") renderList();
+    if (tab === "settings") renderSettings();
+    $("main").scrollTop = 0;
+  }
+  for (const b of document.querySelectorAll(".tabs button")) b.addEventListener("click", () => show(b.dataset.tab));
+
+  // ---- よみとる ----
+  function chipsHtml(list, on, attr) {
+    return list.map((c) => '<button type="button" class="chip' + (c[0] === on ? " on" : "") + '" ' + attr + '="' + esc(c[0]) + '"' + (attr === "data-kind" ? ' role="radio" aria-checked="' + (c[0] === on) + '"' : "") + ">" + esc(c[1]) + "</button>").join("");
+  }
+  const kindChips = () => C.KINDS.map((k) => [k[0], k[2] + " " + k[1]]);
+  function renderRead() {
+    $("kindChips").innerHTML = chipsHtml(kindChips(), ui.kind, "data-kind");
+    $("tray").innerHTML = staged.map((s, i) => '<div class="trayItem"><img src="' + s.url + '" alt="写真 ' + (i + 1) + '"><button type="button" class="small trayDel" data-unstage="' + esc(s.id) + '" aria-label="この写真を外す">✕</button></div>').join("") ||
+      '<div class="trayEmpty">🧾 🍽️ 🪧 🧪<br>レシート・メニュー・看板・成分表示などを撮るか、読み込んでください</div>';
+    $("trayNote").textContent = staged.length ? staged.length + " / " + C.MAX_IMAGES + " 枚。長いレシートやメニューは、分けて撮ると 1 つにまとめて読み取ります" : "";
+    $("readBtn").disabled = !staged.length || busy;
+    $("keyHint").hidden = !!settings.apiKey;
+  }
+  $("kindChips").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-kind]");
+    if (!b) return;
+    ui.kind = b.dataset.kind;
+    renderRead();
+  });
+  $("tray").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-unstage]");
+    if (b) {
+      const s = staged.find((x) => x.id === b.dataset.unstage);
+      if (s) URL.revokeObjectURL(s.url);
+      staged = staged.filter((x) => x.id !== b.dataset.unstage);
+      renderRead();
+      return;
+    }
+    const img = e.target.closest("img");
+    if (img) openViewer(img.src);
+  });
+  $("camBtn").addEventListener("click", () => $("camInput").click());
+  $("fileBtn").addEventListener("click", () => $("fileInput").click());
+  for (const id of ["camInput", "fileInput"]) {
+    $(id).addEventListener("change", async () => {
+      const files = [...$(id).files];
+      $(id).value = "";
+      $("readErr").textContent = "";
+      const room = C.MAX_IMAGES - staged.length;
+      if (files.length > room) $("readErr").textContent = "写真は 1 回に " + C.MAX_IMAGES + " 枚までです（多い分は入れませんでした）";
+      for (const f of files.slice(0, Math.max(0, room))) {
+        try {
+          // 置いておく写真は長い辺 2400px（拡大して見るため）。送るときに 1568px に縮める
+          const b = await resize(f, 2400, 0.88);
+          staged.push({ id: C.newId(), blob: b, url: URL.createObjectURL(b) });
+        } catch (e) {
+          $("readErr").textContent = (e && e.message) || String(e);
+        }
+      }
+      renderRead();
+    });
+  }
+
+  $("readBtn").addEventListener("click", async () => {
+    if (busy || !staged.length) return;
+    $("readErr").textContent = "";
+    if (!settings.apiKey) { $("readErr").textContent = "🔑 先に ⚙️ 設定で API キーを入れてください"; return; }
+    busy = true;
+    $("readBtn").disabled = true;
+    const t0 = Date.now();
+    const tick = setInterval(() => { $("readMsg").textContent = "🤖 読み取っています… " + Math.round((Date.now() - t0) / 1000) + " 秒"; }, 500);
+    try {
+      const wish = $("wish").value;
+      const result = await readPhotos(staged.map((s) => s.blob), ui.kind, wish);
+      const photoIds = [];
+      for (const s of staged) {
+        const ph = { id: C.newId(), blob: s.blob, at: Date.now() };
+        await put("photos", ph);
+        urlCache.set(ph.id, s.url);
+        photoIds.push(ph.id);
+      }
+      const rec = { id: C.newId(), at: Date.now(), kind: ui.kind, wish: wish.trim(), model: settings.model, photoIds, result, memo: "" };
+      records.push(rec);
+      await put("records", rec);
+      staged = [];
+      $("wish").value = "";
+      $("readMsg").textContent = "";
+      ui.open = rec.id;
+      ui.mode = "struct";
+      show("list");
+    } catch (e) {
+      $("readMsg").textContent = "";
+      $("readErr").textContent = "読み取れませんでした: " + ((e && e.message) || e);
+    } finally {
+      clearInterval(tick);
+      busy = false;
+      if (ui.tab === "read") renderRead();
+    }
+  });
+
+  // ---- きろく（一覧） ----
+  const filterChips = () => [["all", "すべて"], ...C.KINDS.filter((k) => k[0] !== "auto").map((k) => [k[0], k[2] + " " + k[1]])];
+  async function renderList() {
+    $("listBox").hidden = !!ui.open;
+    $("detail").hidden = !ui.open;
+    if (ui.open) { renderDetail(); return; }
+    $("filterChips").innerHTML = chipsHtml(filterChips(), ui.filter, "data-filter");
+    const list = C.searchRecords(C.sortRecords(records, ui.sort), ui.q, ui.filter);
+    $("recList").innerHTML = list.length ? list.map((rec) => {
+      const r = rec.result;
+      const total = r.totals.total !== null ? C.money(r.totals.total, r.currency) : "";
+      return '<li><button type="button" data-rec="' + esc(rec.id) + '"><span class="recThumb" data-thumb="' + esc((rec.photoIds || [])[0] || "") + '"></span>' +
+        '<span class="recText"><b>' + esc(C.kindIcon(r.kind)) + " " + esc(C.recordTitle(rec)) + "</b><small>" + esc(C.recordDate(rec)) + (total ? "　💴 " + esc(total) : "") +
+        (r.items.length ? "　品 " + r.items.length : "") + "</small>" + (r.summary ? '<small class="sum">' + esc(r.summary) + "</small>" : "") + "</span></button></li>";
+    }).join("") : '<li class="note">' + (records.length ? "見つかりませんでした" : "まだ記録がありません。📷 よみとる で写真を読み取ると、ここに並びます") + "</li>";
+    $("allJson").disabled = $("allCsv").disabled = !list.length;
+    for (const el of $("recList").querySelectorAll("[data-thumb]")) {
+      if (!el.dataset.thumb) continue;
+      const u = await photoUrl(el.dataset.thumb);
+      if (u && el.isConnected) el.innerHTML = '<img src="' + u + '" alt="" loading="lazy">';
+    }
+  }
+  $("filterChips").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-filter]");
+    if (!b) return;
+    ui.filter = b.dataset.filter;
+    renderList();
+  });
+  $("search").addEventListener("input", () => { ui.q = $("search").value; renderList(); });
+  $("sort").addEventListener("change", () => { ui.sort = $("sort").value; renderList(); });
+  $("recList").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-rec]");
+    if (!b) return;
+    ui.open = b.dataset.rec;
+    ui.mode = "struct";
+    renderList();
+    $("main").scrollTop = 0;
+  });
+  const listed = () => C.searchRecords(C.sortRecords(records, ui.sort), ui.q, ui.filter);
+  $("allJson").addEventListener("click", () => saveFile(C.toJson(listed()), C.fileName("mojicame_" + C.localDate(Date.now()), "json"), "application/json", $("listMsg")));
+  $("allCsv").addEventListener("click", () => saveFile(C.toCsv(listed()), C.fileName("mojicame_" + C.localDate(Date.now()), "csv"), "text/csv", $("listMsg")));
+
+  // ---- きろく（1 つの記録）: 左に元の写真、右に読み取った中身 ----
+  const openRec = () => records.find((r) => r.id === ui.open) || null;
+  const MODES = [["struct", "🧩 表"], ["text", "📝 全文"], ["json", "{ } JSON"]];
+  async function renderDetail() {
+    const rec = openRec();
+    if (!rec) { ui.open = null; renderList(); return; }
+    $("modeChips").innerHTML = chipsHtml(MODES, ui.mode, "data-mode");
+    const r = rec.result;
+    $("resultBody").innerHTML = ui.mode === "json" ? '<pre class="raw">' + esc(JSON.stringify(r, null, 2)) + "</pre>"
+      : ui.mode === "text" ? (r.text ? '<pre class="raw text">' + esc(r.text) + "</pre>" : '<p class="note">（全文はありません）</p>')
+      : resultHtml(rec);
+    $("memo").value = rec.memo || "";
+    $("redoKind").innerHTML = C.KINDS.map((k) => '<option value="' + k[0] + '">' + esc(k[2] + " " + k[1]) + "</option>").join("");
+    $("redoKind").value = rec.kind || "auto";
+    $("detailMsg").textContent = (rec.model ? "🤖 " + rec.model + "　" : "") + new Date(rec.at).toLocaleString("ja-JP") + " に読み取り";
+    const box = $("photos");
+    box.innerHTML = "";
+    for (const id of rec.photoIds || []) {
+      const u = await photoUrl(id);
+      if (!u || !box.isConnected) continue;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "photo";
+      b.setAttribute("aria-label", "写真を大きく見る");
+      b.innerHTML = '<img src="' + u + '" alt="元の写真">';
+      b.addEventListener("click", () => openViewer(u));
+      box.appendChild(b);
+    }
+    if (!box.children.length) box.innerHTML = '<p class="note">（写真がありません）</p>';
+  }
+  function resultHtml(rec) {
+    const r = rec.result, cur = r.currency, t = r.totals;
+    const m = (x) => esc(C.money(x, cur));
+    const h = [];
+    h.push('<div class="resHead"><span class="kindTag">' + esc(C.kindLabel(r.kind)) + "</span><h2>" + esc(C.recordTitle(rec)) + "</h2>" + (r.summary ? "<p>" + esc(r.summary) + "</p>" : "") + "</div>");
+    const basics = [["🏪", r.place.name !== C.recordTitle(rec) ? r.place.name : ""], ["📍", r.place.address], ["☎️", r.place.phone], ["🕘", r.place.hours], ["🔗", r.place.url], ["🗓️", [r.date, r.time].filter(Boolean).join(" ")]].filter((x) => x[1]);
+    if (basics.length) h.push('<dl class="basics">' + basics.map(([i, v]) => "<dt>" + i + "</dt><dd>" + esc(v) + "</dd>").join("") + "</dl>");
+    if (r.items.length) {
+      const cats = [...new Set(r.items.map((it) => it.category))];
+      const byCat = cats.length > 1;
+      h.push("<h3>🛒 " + (r.kind === "menu" ? "料理" : "品") + "（" + r.items.length + "）</h3>");
+      for (const c of byCat ? cats : [null]) {
+        const its = r.items.filter((it) => !byCat || it.category === c);
+        h.push((byCat ? '<h4>' + esc(c || "（分類なし）") + "</h4>" : "") + '<table class="items"><thead><tr><th>名前</th><th class="num">数</th><th class="num">金額</th></tr></thead><tbody>' +
+          its.map((it) => "<tr><td>" + esc(it.name) + (it.taxRate ? ' <span class="rate">' + esc(it.taxRate) + "</span>" : "") + (it.note ? '<small>' + esc(it.note) + "</small>" : "") + "</td>" +
+            '<td class="num">' + (it.qty !== null ? esc(it.qty) : "") + (it.unitPrice !== null && it.qty !== null && it.qty !== 1 ? "<small>@" + m(it.unitPrice) + "</small>" : "") + "</td>" +
+            '<td class="num">' + m(it.price) + "</td></tr>").join("") + "</tbody></table>");
+      }
+    }
+    const tl = [["subtotal", "小計"], ["discount", "値引き"], ["tax", "消費税"], ["total", "合計"], ["paid", "預かり"], ["change", "おつり"]].filter(([k]) => t[k] !== null);
+    const pts = [["pointsEarned", "付いたポイント"], ["pointsUsed", "使ったポイント"], ["pointsBalance", "ポイント残高"]].filter(([k]) => t[k] !== null);
+    if (tl.length || t.taxDetails.length || pts.length || t.payment) {
+      h.push('<h3>💴 合計</h3><table class="totals"><tbody>' +
+        tl.map(([k, label]) => '<tr class="' + (k === "total" ? "grand" : "") + '"><th>' + label + '</th><td class="num">' + m(t[k]) + "</td></tr>").join("") +
+        t.taxDetails.map((d) => "<tr><th>消費税 " + esc(d.rate) + (d.base !== null ? "<small>対象 " + m(d.base) + "</small>" : "") + '</th><td class="num">' + m(d.amount) + "</td></tr>").join("") +
+        (t.payment ? '<tr><th>支払い</th><td class="num">' + esc(t.payment) + "</td></tr>" : "") +
+        pts.map(([k, label]) => "<tr><th>🎁 " + label + '</th><td class="num">' + esc(t[k].toLocaleString("ja-JP")) + " pt</td></tr>").join("") + "</tbody></table>");
+      const chk = C.checkSum(r);
+      if (chk && !chk.ok) h.push('<p class="warn">⚠️ 品の金額の合計（' + m(chk.sum) + "）が小計・合計と " + m(Math.abs(chk.diff)) + " ずれています。読み違いか、写っていない品があるかもしれません。写真と見比べてください</p>");
+    }
+    if (r.ingredients.length) h.push("<h3>🧪 原材料</h3><p>" + esc(r.ingredients.join("、")) + "</p>");
+    if (r.allergens.length) h.push('<h3>⚠️ アレルゲン</h3><p class="tags">' + r.allergens.map((a) => "<span>" + esc(a) + "</span>").join("") + "</p>");
+    if (r.nutrition.length) h.push('<h3>📊 栄養成分</h3><table class="totals"><tbody>' + r.nutrition.map((n) => "<tr><th>" + esc(n.name) + '</th><td class="num">' + esc(n.amount) + "</td></tr>").join("") + "</tbody></table>");
+    if (r.fields.length) h.push('<h3>📄 そのほかの項目</h3><dl class="fields">' + r.fields.map((f) => "<dt>" + esc(f.label) + "</dt><dd>" + esc(f.value) + "</dd>").join("") + "</dl>");
+    if (r.warnings.length) h.push('<h3>🤔 AI が自信のない所</h3><ul class="warnList">' + r.warnings.map((w) => "<li>" + esc(w) + "</li>").join("") + "</ul>");
+    h.push('<p class="note">AI の読み取りはまちがうことがあります。大事な数字は写真で確かめてください。</p>');
+    return h.join("");
+  }
+  $("modeChips").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-mode]");
+    if (!b) return;
+    ui.mode = b.dataset.mode;
+    renderDetail();
+  });
+  $("back").addEventListener("click", () => { ui.open = null; renderList(); });
+  $("memo").addEventListener("change", async () => {
+    const rec = openRec();
+    if (!rec) return;
+    rec.memo = $("memo").value.trim().slice(0, 2000);
+    await put("records", rec);
+    $("detailMsg").textContent = "📝 メモを残しました";
+  });
+  $("delRec").addEventListener("click", async () => {
+    const rec = openRec();
+    if (!rec || !confirm("この記録と写真を消しますか？")) return;
+    for (const id of rec.photoIds || []) {
+      await del("photos", id);
+      const u = urlCache.get(id);
+      if (u) { URL.revokeObjectURL(u); urlCache.delete(id); }
+    }
+    records = records.filter((r) => r.id !== rec.id);
+    await del("records", rec.id);
+    ui.open = null;
+    renderList();
+  });
+  $("outJson").addEventListener("click", () => { const rec = openRec(); if (rec) saveFile(C.toJson([rec]), C.fileName(C.recordTitle(rec), "json"), "application/json", $("detailMsg")); });
+  $("outCsv").addEventListener("click", () => { const rec = openRec(); if (rec) saveFile(C.toCsv([rec]), C.fileName(C.recordTitle(rec), "csv"), "text/csv", $("detailMsg")); });
+  $("outText").addEventListener("click", () => { const rec = openRec(); if (rec) saveFile(C.toText(rec), C.fileName(C.recordTitle(rec), "txt"), "text/plain", $("detailMsg")); });
+  $("copyText").addEventListener("click", async () => {
+    const rec = openRec();
+    if (!rec) return;
+    try { await navigator.clipboard.writeText(C.toText(rec)); $("detailMsg").textContent = "📋 写しました（ほかの app に貼れます）"; }
+    catch (e) { $("detailMsg").textContent = "写せませんでした（このブラウザでは使えません）。「テキスト」で書き出してください"; }
+  });
+  $("redo").addEventListener("click", async () => {
+    const rec = openRec();
+    if (!rec || busy) return;
+    if (!confirm("同じ写真を、もう一度 AI に読み取ってもらいます（そのぶん使った額が増えます）。今の中身は新しい中身に置き換わります。よいですか？")) return;
+    busy = true;
+    $("redo").disabled = true;
+    $("detailMsg").textContent = "🤖 読み直しています…";
+    try {
+      const blobs = [];
+      for (const id of rec.photoIds || []) { const p = await get("photos", id); if (p && p.blob) blobs.push(p.blob); }
+      const kind = $("redoKind").value;
+      rec.result = await readPhotos(blobs, kind, rec.wish);
+      rec.kind = kind;
+      rec.model = settings.model;
+      rec.at = Date.now();
+      await put("records", rec);
+      await renderDetail();
+      $("detailMsg").textContent = "✅ 読み直しました";
+    } catch (e) {
+      $("detailMsg").textContent = "読み直せませんでした: " + ((e && e.message) || e);
+    } finally {
+      busy = false;
+      $("redo").disabled = false;
+    }
+  });
+
+  // ファイルにする。共有できる端末（iPhone など）は共有の画面を出し、できなければダウンロード
+  async function saveFile(text, name, type, msg) {
+    try {
+      const file = new File([text], name, { type });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: name }); msg.textContent = "📤 共有の画面を出しました"; return; }
+        catch (e) { if (e && e.name === "AbortError") { msg.textContent = "やめました"; return; } }
+      }
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(file);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+      msg.textContent = "📥 " + name + " を保存しました";
+    } catch (e) {
+      msg.textContent = "書き出せませんでした: " + ((e && e.message) || e);
+    }
+  }
+
+  // ---- 写真を大きく見る ----
+  function openViewer(src) {
+    $("viewerImg").src = src;
+    $("viewer").hidden = false;
+  }
+  $("viewerClose").addEventListener("click", () => { $("viewer").hidden = true; });
+
+  // ---- 設定 ----
+  function renderSettings() {
+    $("apiKey").value = settings.apiKey ? "••••••••" + settings.apiKey.slice(-4) : "";
+    const known = C.MODELS.some((m) => m[0] === settings.model);
+    $("model").innerHTML = C.MODELS.map((m) => '<option value="' + m[0] + '">' + esc(m[1]) + "</option>").join("") + '<option value="__other">その他（名前を書く）</option>';
+    $("model").value = known ? settings.model : "__other";
+    $("modelOther").hidden = known;
+    if (!known) $("modelOther").value = settings.model;
+    $("spendNow").textContent = C.usd(spend.usd) + "（" + spend.calls + " 回。返事に付く使ったトークン数から、この端末で数えた概算。本当の請求は Anthropic の Console で）";
+    $("verNow").textContent = C.shortVersion(C.APP_VERSION);
+  }
+  async function saveSettings() { await put("kv", settings, "settings"); }
+  $("saveKey").addEventListener("click", async () => {
+    const v = $("apiKey").value.trim();
+    if (v.startsWith("••••")) return;
+    if (!C.validKey(v)) { alert("API キーの形が違います"); return; }
+    settings.apiKey = v;
+    await saveSettings();
+    renderSettings();
+  });
+  $("clearKey").addEventListener("click", async () => {
+    if (!confirm("API キーをこの端末から消しますか？")) return;
+    settings.apiKey = "";
+    await saveSettings();
+    renderSettings();
+  });
+  $("apiKey").addEventListener("focus", () => { if ($("apiKey").value.startsWith("••••")) $("apiKey").value = ""; });
+  $("model").addEventListener("change", async () => {
+    const v = $("model").value;
+    $("modelOther").hidden = v !== "__other";
+    if (v !== "__other") { settings.model = v; await saveSettings(); }
+    else $("modelOther").focus();
+  });
+  $("modelOther").addEventListener("change", async () => {
+    const v = $("modelOther").value.trim();
+    if (!C.validModel(v)) { alert("モデルの名前は、英数字と - . _ だけです"); return; }
+    settings.model = v;
+    await saveSettings();
+  });
+  $("resetAll").addEventListener("click", async () => {
+    if (!confirm("API キー・写真・読み取った記録を、この端末から全部消します。よいですか？")) return;
+    for (const s of STORES) mem[s].clear();
+    try { (await db()).close(); } catch (e) { /* 開けていなければそのまま */ }
+    await new Promise((resolve) => { const r = indexedDB.deleteDatabase(DB_NAME); r.onsuccess = r.onerror = r.onblocked = () => resolve(); });
+    location.reload();
+  });
+
+  // ---- 最新か確かめる（たびすけ・ゲーム工房と同じ形）----
+  const PAGE_FILES = ["./", "index.html", "core.js", "app.js", "style.css", "manifest.webmanifest", "icon.svg", "icon-maskable.svg"];
+  $("checkVer").addEventListener("click", async () => {
+    const msg = $("verMsg");
+    if (location.protocol === "file:") { msg.textContent = "📁 ファイルから開いているので確かめられません"; return; }
+    $("checkVer").disabled = true;
+    msg.textContent = "🔄 確かめています…";
+    try {
+      const res = await fetch("sw.js?fresh=" + Date.now(), { cache: "no-store", credentials: "omit" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const latest = C.parseSwVersion(await res.text());
+      if (!latest) throw new Error("バージョンを読めませんでした");
+      if (latest === C.APP_VERSION) { msg.textContent = "✅ 最新です（" + C.shortVersion(latest) + "）"; return; }
+      msg.textContent = "🆕 " + C.shortVersion(latest) + " があります。更新しています…";
+      await Promise.all(PAGE_FILES.map((u) => fetch(u, { cache: "reload", credentials: "omit" }).catch(() => null)));
+      const reg = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration().catch(() => null) : null;
+      if (reg) await new Promise((resolve) => { navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true }); setTimeout(resolve, 5000); reg.update().catch(resolve); });
+      location.reload();
+    } catch (e) {
+      msg.textContent = "⚠️ 確かめられませんでした（" + ((e && e.message) || e) + "）";
+    } finally {
+      $("checkVer").disabled = false;
+    }
+  });
+
+  // ---- iPhone のホーム画面のアイコン（icon.svg を 180px の PNG に描いて差し替える） ----
+  function touchIcon() {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const cv = document.createElement("canvas");
+        cv.width = cv.height = 180;
+        const g = cv.getContext("2d");
+        g.fillStyle = "#3b5bdb";
+        g.fillRect(0, 0, 180, 180);
+        g.drawImage(img, -12, -12, 204, 204);   // 角の丸い地の外の余白を切って、四角いっぱいにする（角は iPhone が丸める）
+        $("touchIcon").href = cv.toDataURL("image/png");
+      } catch (e) { /* 描けなければ SVG のまま */ }
+    };
+    img.src = "icon.svg";
+  }
+
+  // ---- はじめ ----
+  async function start() {
+    if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js").catch(() => {});
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});   // 写真を勝手に消されにくくする
+    touchIcon();
+    const s = await get("kv", "settings").catch(() => null);
+    if (s && typeof s === "object") settings = { apiKey: typeof s.apiKey === "string" ? s.apiKey : "", model: C.validModel(s.model) ? s.model : C.DEFAULT_MODEL };
+    const sp = await get("kv", "spend").catch(() => null);
+    if (sp && typeof sp === "object") spend = { usd: +sp.usd || 0, calls: +sp.calls || 0 };
+    records = ((await all("records").catch(() => [])) || []).filter((r) => r && r.result).map((r) => ({ ...r, result: C.normResult(r.result) }));
+    show("read");
+  }
+  start().catch((err) => { document.body.textContent = "起動できませんでした: " + err; });
+})();

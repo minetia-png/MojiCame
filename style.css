@@ -1,0 +1,123 @@
+/* モジカメ（Issue #73）。色: 藍 #3b5bdb が主役（選んだ物・読み取る）、黄 #fcc419 が注意・合わない、赤 #e03131 が消す・アレルゲン、地は #f5f7ff */
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body { font-family: system-ui, -apple-system, sans-serif; color: #1f2440; background: #f5f7ff; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); -webkit-text-size-adjust: 100%; }
+button { font: inherit; padding: 8px 12px; border: 1px solid #c5cdf0; border-radius: 10px; background: #fff; color: inherit; cursor: pointer; min-height: 44px; min-width: 44px; }
+button.primary { background: #3b5bdb; border-color: #3b5bdb; color: #fff; font-weight: 700; }
+button.big { font-size: 18px; flex: 1; min-height: 56px; }
+button.wide { width: 100%; min-height: 52px; font-size: 18px; margin-top: 14px; }
+button:disabled { opacity: .5; cursor: default; }
+button.danger { color: #c92a2a; border-color: #f0b0b0; }
+button.small { min-height: 32px; min-width: 32px; padding: 2px 8px; font-size: 13px; }
+input, textarea, select { font: inherit; font-size: 16px; padding: 8px; border: 1px solid #c5cdf0; border-radius: 10px; width: 100%; background: #fff; color: inherit; min-height: 44px; }
+textarea { resize: vertical; line-height: 1.5; }
+a { color: #1c7ed6; }
+h1.appName { font-size: 20px; display: flex; align-items: center; gap: 8px; margin: 6px 0 12px; flex-wrap: wrap; }
+h1.appName small { font-size: 13px; font-weight: 400; color: #5c6385; }
+h2 { font-size: 17px; margin: 20px 0 8px; }
+h3 { font-size: 15px; margin: 18px 0 6px; color: #2f44b0; }
+h4 { font-size: 14px; margin: 12px 0 4px; color: #5c6385; }
+.note { color: #5c6385; font-size: 13px; line-height: 1.6; }
+.error { color: #c92a2a; font-size: 14px; margin: 6px 0 0; min-height: 1em; }
+.warn { background: #fff9db; border: 1px solid #fcc419; border-radius: 10px; padding: 8px 10px; font-size: 13px; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.row input, .row select { flex: 1; min-width: 0; }
+.spacer { flex: 1; }
+
+main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+.view { padding: 10px 12px 24px; max-width: 1100px; margin: 0 auto; }
+#readView, #settingsView { max-width: 640px; }
+
+/* 札 */
+.chips { display: flex; gap: 6px; flex-wrap: wrap; padding: 2px 0 8px; }
+.chip { border-radius: 99px; padding: 6px 14px; min-height: 40px; font-size: 14px; }
+.chip.on { background: #3b5bdb; border-color: #3b5bdb; color: #fff; }
+
+/* よみとる: 写真の皿 */
+.tray { display: flex; gap: 8px; overflow-x: auto; min-height: 140px; background: #fff; border: 2px dashed #c5cdf0; border-radius: 14px; padding: 8px; align-items: center; }
+.trayEmpty { flex: 1; text-align: center; color: #5c6385; font-size: 14px; line-height: 1.9; }
+.trayItem { position: relative; flex: none; }
+.trayItem img { height: 124px; border-radius: 8px; display: block; cursor: zoom-in; }
+.trayDel { position: absolute; top: 4px; right: 4px; background: rgba(255,255,255,.9); }
+.pickRow { margin-top: 10px; }
+.wishBox { margin-top: 12px; }
+.wishBox summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: #2f44b0; }
+
+/* きろく: 一覧 */
+.recList { list-style: none; padding: 0; margin: 8px 0 0; }
+.recList button { width: 100%; text-align: left; display: flex; gap: 10px; align-items: center; margin-bottom: 8px; padding: 8px 10px; }
+.recThumb { flex: none; width: 56px; height: 56px; border-radius: 8px; overflow: hidden; background: #e7ebfb; }
+.recThumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.recText { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.recText b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recText small { color: #5c6385; font-size: 12px; }
+.recText .sum { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.exportAll { margin-top: 12px; }
+
+/* きろく: 1 つの記録。スマホは写真が上、幅 900px 以上は左右に並べる */
+.detailTop { margin-bottom: 8px; }
+.split { display: flex; flex-direction: column; gap: 12px; }
+.photos { display: flex; gap: 8px; overflow-x: auto; }
+.photo { padding: 0; border-radius: 10px; overflow: hidden; flex: none; background: #fff; cursor: zoom-in; }
+.photo img { display: block; max-height: 260px; max-width: 80vw; }
+.result { min-width: 0; }
+@media (min-width: 900px) {
+  .split { flex-direction: row; align-items: flex-start; }
+  .photos { flex: 0 0 44%; flex-direction: column; overflow: visible; position: sticky; top: 0; }
+  .photo img { max-height: none; max-width: 100%; width: 100%; }
+  .result { flex: 1; }
+}
+.resHead h2 { margin: 6px 0 4px; font-size: 20px; }
+.resHead p { margin: 0; color: #3d4466; }
+.kindTag { display: inline-block; font-size: 12px; background: #e7ebfb; color: #2f44b0; border-radius: 99px; padding: 2px 10px; }
+.basics, .fields { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 10px 0; font-size: 14px; }
+.basics dt { text-align: center; }
+.basics dd, .fields dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fields dt { color: #5c6385; font-size: 13px; }
+table.items, table.totals { width: 100%; border-collapse: collapse; font-size: 14px; background: #fff; border-radius: 10px; overflow: hidden; }
+.items th, .items td, .totals th, .totals td { padding: 6px 8px; border-bottom: 1px solid #e7ebfb; text-align: left; vertical-align: top; }
+.items thead th { background: #eef1fd; font-size: 12px; color: #5c6385; }
+.items td small, .totals th small { display: block; color: #5c6385; font-size: 12px; font-weight: 400; }
+.num { text-align: right !important; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.totals th { font-weight: 400; }
+.totals tr.grand th, .totals tr.grand td { font-weight: 800; font-size: 16px; color: #2f44b0; }
+.rate { font-size: 11px; background: #fff3bf; border-radius: 6px; padding: 0 4px; }
+.tags { display: flex; gap: 6px; flex-wrap: wrap; }
+.tags span { background: #ffe3e3; color: #c92a2a; border-radius: 99px; padding: 2px 10px; font-size: 13px; font-weight: 700; }
+.warnList { font-size: 13px; color: #5c6385; padding-left: 18px; }
+pre.raw { background: #fff; border: 1px solid #e0e5fa; border-radius: 10px; padding: 10px; font-size: 12px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.raw.text { font-size: 14px; font-family: inherit; line-height: 1.6; }
+
+/* 下のタブ */
+.tabs { display: flex; background: #3b5bdb; flex: none; padding-bottom: env(safe-area-inset-bottom); }
+.tabs button { flex: 1; border: 0; border-radius: 0; background: transparent; color: #dbe4ff; display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 6px 2px 5px; min-height: 52px; }
+.tabs button.on { background: #f5f7ff; color: #2f44b0; font-weight: 700; }
+.tabs .tabIcon { font-size: 22px; line-height: 1.1; }
+.tabs .tabName { font-size: 11px; }
+
+/* 写真を大きく見る（指で広げて読める） */
+.viewer { position: fixed; inset: 0; background: rgba(15, 20, 45, .94); display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px; z-index: 10; padding-top: calc(12px + env(safe-area-inset-top)); }
+.viewerImg { flex: 1; width: 100%; overflow: auto; touch-action: pan-x pan-y pinch-zoom; text-align: center; }
+.viewerImg img { max-width: 100%; }
+.viewer button { background: #fff; }
+
+.verRow { margin-top: 18px; }
+.resetRow { margin-top: 28px; }
+
+@media (prefers-color-scheme: dark) {
+  body { background: #11142a; color: #e3e7fb; }
+  button, input, textarea, select, .tray, .photo, table.items, table.totals, pre.raw { background: #1b2040; border-color: #313866; }
+  .items thead th { background: #232a52; }
+  .items th, .items td, .totals th, .totals td { border-color: #2a3160; }
+  .note, h1.appName small, .recText small, .items td small, .totals th small, .fields dt, h4, .trayEmpty, .warnList { color: #a6aed6; }
+  h3, .wishBox summary, .totals tr.grand th, .totals tr.grand td { color: #9fb2ff; }
+  .resHead p { color: #c8cef0; }
+  .kindTag { background: #232a52; color: #9fb2ff; }
+  .warn { background: #3a3315; border-color: #8a6d00; }
+  .rate { background: #4a3f10; }
+  .tags span { background: #4a1c1c; color: #ffa8a8; }
+  .tabs button.on { background: #11142a; color: #9fb2ff; }
+  .recThumb { background: #232a52; }
+  a { color: #74c0fc; }
+}

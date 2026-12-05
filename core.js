@@ -1,0 +1,330 @@
+// 画像の文字を読み取って構造にする app「モジカメ」（mojicame/。Issue #73）の、DOM に触らない部品。
+// レシート・メニュー・看板・成分表示などの写真を Claude に送り、商品名・値段・消費税・ポイント・住所・説明・原材料などを JSON で返してもらう。
+// 送り先は Anthropic の Messages API だけ（ページの CSP でも connect-src をそこと同じ住所だけに絞る）。キーは URL に入れない。
+// 作りはたびすけ（travel/core.js）とゲーム工房を元にした（送り方・モデルの並び・使った額の概算。2026-12-05）。
+// ブラウザでは window.CL_MOJI に、Node（テスト）では module.exports に出す。
+(function (root) {
+  "use strict";
+
+  // アプリのバージョン。sw.js の VERSION と同じ文字にする（テストで確かめる）。中身を変えたら両方を上げる。
+  const APP_VERSION = "crypto_lab_mojicame-v1";
+  function parseSwVersion(text) {
+    const m = /const VERSION = "([^"]+)"/.exec(String(text || ""));
+    return m ? m[1] : null;
+  }
+  function shortVersion(v) { return String(v || "").replace(/^crypto_lab_mojicame-/, ""); }
+
+  const ENDPOINT = "https://api.anthropic.com/v1/messages";
+  const MAX_TOKENS = 12000;
+  const MAX_IMAGES = 4;          // 1 回に送る写真（長いレシートを分けて撮る・メニューの複数ページ）
+  const IMAGE_SIDE = 1568;       // 送る写真の長い辺（px）。これより大きいと API の側で縮められる
+  const MAX_WISH = 1000;
+  const DEFAULT_MODEL = "claude-sonnet-5-5";
+  const MODELS = [
+    ["claude-sonnet-5-5", "Sonnet 5.5（既定。出来と値段のつり合い）"],
+    ["claude-haiku-5-5", "Haiku 5.5（安くて速い。細かい字は苦手なことがある）"],
+    ["claude-opus-5-5", "Opus 5.5（丁寧。高い）"],
+    ["claude-fable-5-2", "Fable 5.2（いちばん高性能。いちばん高い）"]
+  ];
+
+  function validModel(m) { return typeof m === "string" && m.length > 0 && m.length <= 100 && /^[A-Za-z0-9._-]+$/.test(m); }
+  function validKey(k) { return typeof k === "string" && k.length >= 10 && k.length <= 300 && /^[\x21-\x7e]+$/.test(k); }
+
+  /** 設定と中身から、送る先・見出し・中身を作る。 */
+  function buildRequest(s, o) {
+    if (!validKey(s.apiKey)) throw new Error("API キーが入っていないか、形が違います（⚙️ 設定で入れてください）");
+    if (!validModel(s.model)) throw new Error("モデルの名前は、英数字と - . _ だけです（⚙️ 設定で選んでください）");
+    return {
+      url: ENDPOINT,
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": s.apiKey,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true"
+      },
+      body: { model: s.model, max_tokens: o.maxTokens, system: o.system, messages: o.messages }
+    };
+  }
+
+  /** 返事から文と、出力の上限で切れたか（cut）を取り出す。 */
+  function readReply(v) {
+    v = v || {};
+    const text = (Array.isArray(v.content) ? v.content : []).map((b) => (b && b.type === "text" && typeof b.text === "string" ? b.text : "")).join("");
+    return { text, cut: v.stop_reason === "max_tokens" };
+  }
+
+  /** 返事の中の ```json の囲みを読む。無ければ全体の { … } を JSON として読んでみる。読めなければ投げる。 */
+  function readJsonBlock(text) {
+    text = String(text || "");
+    const m = /```json\s*\n([\s\S]*?)\n?```/.exec(text);
+    let raw = m ? m[1] : text.trim();
+    if (!m) {
+      const a = raw.indexOf("{"), b = raw.lastIndexOf("}");
+      if (a >= 0 && b > a) raw = raw.slice(a, b + 1);
+    }
+    try { return JSON.parse(raw); } catch (e) { throw new Error("AI の返事の JSON が読めませんでした: " + e.message); }
+  }
+
+  // ---- 写真の種類 ----
+  // auto は「おまかせ」（AI が見て決める）。返ってくる kind は auto 以外のどれか
+  const KINDS = [
+    ["auto", "おまかせ", "✨"],
+    ["receipt", "レシート", "🧾"],
+    ["menu", "メニュー", "🍽️"],
+    ["sign", "看板・掲示", "🪧"],
+    ["label", "成分表示", "🧪"],
+    ["other", "そのほか", "📄"]
+  ];
+  const KIND_IDS = KINDS.map((k) => k[0]);
+  function findKind(id) { return KINDS.find((k) => k[0] === id) || KINDS[5]; }
+  function kindLabel(id) { const k = findKind(id); return k[2] + " " + k[1]; }
+  function kindIcon(id) { return findKind(id)[2]; }
+
+  const SYSTEM = [
+    "あなたは、写真に写った文字（レシート・領収書・メニュー・看板・掲示・商品の成分表示・説明書など）を読み取り、決まった形の JSON に整える係です。",
+    "返事は 1 つの ```json の囲みだけにしてください。前後に文を書かないでください。",
+    "JSON の形（分からない所・写っていない所は、空の文字・null・空の配列にする）:",
+    '{"kind":"receipt|menu|sign|label|other","title":"店名・商品名・看板の題など","summary":"何の写真かを 1 文で",',
+    '"place":{"name":"店・施設の名前","address":"住所","phone":"電話","url":"URL","hours":"営業時間"},',
+    '"date":"YYYY-MM-DD か空","time":"HH:MM か空","currency":"JPY など",',
+    '"items":[{"name":"商品名・料理名","qty":1,"unitPrice":100,"price":100,"taxRate":"8% か 10% か空","category":"分類（飲み物・前菜など）","note":"説明・割引・軽減税率の印など"}],',
+    '"totals":{"subtotal":null,"tax":null,"taxDetails":[{"rate":"8%","base":null,"amount":null}],"discount":null,"total":null,"pointsEarned":null,"pointsUsed":null,"pointsBalance":null,"payment":"現金・カードなど","paid":null,"change":null},',
+    '"ingredients":["原材料を書いてある順に"],"allergens":["アレルゲン"],"nutrition":[{"name":"エネルギー","amount":"123kcal"}],',
+    '"fields":[{"label":"ほかに読み取れた項目の名前（説明文・注意書き・賞味期限・内容量・登録番号など）","value":"中身"}],',
+    '"text":"写っている文字の全文（上から順に。改行は \\n）","warnings":["読めなかった所・自信のない所"]}',
+    "決まり:",
+    "- 金額・数量・ポイントは数（カンマや ¥ や 円 を外す）。値引きは負の数。読めない数は null。",
+    "- 書いていないことを作らない。推し量った所は warnings に書く。",
+    "- メニューは料理ごとに items に入れ、分類（前菜・飲み物など）は category に書く。値段が複数（S・M・L など）あるときは note に書き、price はいちばん小さいもの。",
+    "- 成分表示は、原材料を ingredients、アレルゲンを allergens、栄養成分表示を nutrition に入れ、内容量・賞味期限・保存方法・製造者などは fields に入れる。",
+    "- 看板・掲示は、題を title、説明文や注意書きを fields に入れる。",
+    "- レシートの軽減税率の印（※・★ など）は、その商品の taxRate を 8% にする。インボイスの登録番号（T と 13 桁）は fields に入れる。",
+    "- クレジットカードの番号・会員番号・電話番号のうち人のものは、下 4 桁だけを残し、ほかを * にする。店の電話・住所はそのまま。",
+    "- text は写っている文字をできるだけそのまま書き起こす。",
+    "- 写真が何枚かあるときは、1 つのもの（長いレシートを分けて撮った・メニューのページ）として 1 つにまとめる。",
+    "- 画面の文は写っている言葉のまま。summary と warnings は日本語。"
+  ].join("\n");
+
+  /** 送る中身。images は { media: "image/jpeg", data: base64 } の並び。kind は選んだ種類、wish は利用者が書いた「ほしい情報」。 */
+  function readContent(images, kind, wish) {
+    if (!Array.isArray(images) || !images.length) throw new Error("写真がありません（📷 で撮るか、🖼️ で読み込んでください）");
+    if (images.length > MAX_IMAGES) throw new Error("写真は 1 回に " + MAX_IMAGES + " 枚までです");
+    const content = images.map((im, i) => [
+      { type: "text", text: "写真 " + (i + 1) + " / " + images.length },
+      { type: "image", source: { type: "base64", media_type: im.media || "image/jpeg", data: im.data } }
+    ]).flat();
+    const lines = [];
+    lines.push(kind && kind !== "auto" && KIND_IDS.includes(kind) ? "写真の種類: " + findKind(kind)[1] + "（kind は " + kind + "）" : "写真の種類: おまかせ（見て kind を決めてください）");
+    const w = String(wish || "").trim().slice(0, MAX_WISH);
+    if (w) lines.push("利用者がとくにほしい情報（形はそのままで、この情報を漏らさず入れる）: " + w);
+    lines.push("決まった形の JSON で返してください。");
+    content.push({ type: "text", text: lines.join("\n") });
+    return content;
+  }
+
+  function str(x, max) { return typeof x === "string" ? x.trim().slice(0, max || 300) : (typeof x === "number" && isFinite(x) ? String(x) : ""); }
+  /** 数にする。"¥1,234" "1,234円" "-50" も読む。読めなければ null。 */
+  function amount(x) {
+    if (typeof x === "number") return isFinite(x) ? x : null;
+    if (typeof x !== "string") return null;
+    const s = x.replace(/[¥￥円,，\s]/g, "").replace(/^[−–ー]/, "-").replace(/[０-９．]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+    if (!/^-?\d+(\.\d+)?$/.test(s)) return null;
+    return parseFloat(s);
+  }
+  function ymd(x) { const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(str(x, 10)); return m ? m[1] + "-" + m[2].padStart(2, "0") + "-" + m[3].padStart(2, "0") : ""; }
+  function hhmm(x) {
+    const m = /^(\d{1,2})[:：](\d{2})/.exec(str(x, 10));
+    if (!m) return "";
+    return +m[1] <= 29 && +m[2] < 60 ? m[1].padStart(2, "0") + ":" + m[2] : "";
+  }
+  const obj = (x) => (x && typeof x === "object" && !Array.isArray(x) ? x : {});
+  const arr = (x, n) => (Array.isArray(x) ? x.slice(0, n) : []);
+
+  /** AI の返事を、画面と書き出しで使う形にそろえる。変な値は捨てる。 */
+  function normResult(v) {
+    v = obj(v);
+    const pl = obj(v.place), t = obj(v.totals);
+    return {
+      kind: KIND_IDS.includes(v.kind) && v.kind !== "auto" ? v.kind : "other",
+      title: str(v.title, 120),
+      summary: str(v.summary, 300),
+      place: { name: str(pl.name, 120), address: str(pl.address, 200), phone: str(pl.phone, 40), url: str(pl.url, 200), hours: str(pl.hours, 200) },
+      date: ymd(v.date), time: hhmm(v.time),
+      currency: /^[A-Z]{3}$/.test(str(v.currency, 3)) ? str(v.currency, 3) : "JPY",
+      items: arr(v.items, 300).map((it) => {
+        it = obj(it);
+        return { name: str(it.name, 160), qty: amount(it.qty), unitPrice: amount(it.unitPrice), price: amount(it.price), taxRate: str(it.taxRate, 10), category: str(it.category, 60), note: str(it.note, 300) };
+      }).filter((it) => it.name || it.price !== null),
+      totals: {
+        subtotal: amount(t.subtotal), tax: amount(t.tax),
+        taxDetails: arr(t.taxDetails, 6).map((d) => ({ rate: str(obj(d).rate, 10), base: amount(obj(d).base), amount: amount(obj(d).amount) })).filter((d) => d.rate || d.amount !== null),
+        discount: amount(t.discount), total: amount(t.total),
+        pointsEarned: amount(t.pointsEarned), pointsUsed: amount(t.pointsUsed), pointsBalance: amount(t.pointsBalance),
+        payment: str(t.payment, 60), paid: amount(t.paid), change: amount(t.change)
+      },
+      ingredients: arr(v.ingredients, 200).map((s) => str(s, 200)).filter(Boolean),
+      allergens: arr(v.allergens, 60).map((s) => str(s, 60)).filter(Boolean),
+      nutrition: arr(v.nutrition, 40).map((n) => ({ name: str(obj(n).name, 60), amount: str(obj(n).amount, 60) })).filter((n) => n.name),
+      fields: arr(v.fields, 80).map((f) => ({ label: str(obj(f).label, 80), value: str(obj(f).value, 2000) })).filter((f) => f.label && f.value),
+      text: typeof v.text === "string" ? v.text.trim().slice(0, 20000) : "",
+      warnings: arr(v.warnings, 20).map((s) => str(s, 300)).filter(Boolean)
+    };
+  }
+
+  /** 返事を読む。中身が何も無ければ投げる。 */
+  function parseReply(text) {
+    const r = normResult(readJsonBlock(text));
+    if (!r.title && !r.text && !r.items.length && !r.fields.length && !r.ingredients.length) throw new Error("AI の返事に、読み取った中身がありませんでした（写真の文字が小さい・ぼけているかもしれません）");
+    return r;
+  }
+
+  /** 品の金額の合計（値段のある品だけ）。レシートの合計と比べて、読み違いの目安にする。 */
+  function itemsSum(r) {
+    let s = 0, n = 0;
+    for (const it of r.items) if (it.price !== null) { s += it.price; n++; }
+    return n ? Math.round(s * 100) / 100 : null;
+  }
+  /** 品の合計と、小計か合計が合うか。合わなければ差（合計 − 品の合計）。比べられなければ null。 */
+  function checkSum(r) {
+    const s = itemsSum(r);
+    if (s === null) return null;
+    const t = r.totals;
+    const cands = [t.subtotal, t.total, t.total !== null && t.tax !== null ? t.total - t.tax : null].filter((x) => x !== null);
+    if (!cands.length) return null;
+    if (cands.some((c) => Math.abs(c - s) < 0.01 || (t.discount !== null && Math.abs(c - s - t.discount) < 0.01))) return { ok: true, sum: s, diff: 0 };
+    return { ok: false, sum: s, diff: Math.round((cands[0] - s) * 100) / 100 };
+  }
+
+  /** 金額の見せ方。円は 1,234 円、ほかは 12.34 USD。 */
+  function money(x, cur) {
+    if (x === null || x === undefined || !isFinite(x)) return "";
+    if (!cur || cur === "JPY") return x.toLocaleString("ja-JP") + " 円";
+    return x.toLocaleString("ja-JP", { minimumFractionDigits: 0, maximumFractionDigits: 2 }) + " " + cur;
+  }
+
+  // ---- 記録（1 回の読み取り） ----
+  // { id, at, kind, wish, model, photoIds: [...], result: normResult の形, memo }
+  function recordTitle(rec) {
+    const r = rec.result || {};
+    return r.title || (r.place && r.place.name) || r.summary || findKind(r.kind || rec.kind)[1];
+  }
+  /** 記録の日付（並べる鍵）。写真に書いてある日付か、読み取った日。 */
+  function recordDate(rec) { return (rec.result && rec.result.date) || localDate(rec.at || 0); }
+  function localDate(ms) {
+    const d = new Date(ms);
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+  function sortRecords(list, order) {
+    const s = list.slice().sort((a, b) => (order === "date" ? recordDate(a).localeCompare(recordDate(b)) : 0) || (a.at || 0) - (b.at || 0));
+    return order === "old" ? s : s.reverse();
+  }
+  function recordText(rec) {
+    const r = rec.result || {};
+    return [recordTitle(rec), r.summary, r.place && Object.values(r.place).join(" "), (r.items || []).map((i) => i.name + " " + i.category + " " + i.note).join(" "),
+      (r.ingredients || []).join(" "), (r.allergens || []).join(" "), (r.fields || []).map((f) => f.label + " " + f.value).join(" "), r.text, rec.memo].filter(Boolean).join("\n");
+  }
+  /** 種類（all なら全部）とキーワード（空白で区切ると全部を含むもの）で探す。 */
+  function searchRecords(list, q, kind) {
+    const words = String(q || "").toLowerCase().split(/\s+/).filter(Boolean);
+    return list.filter((rec) => (!kind || kind === "all" || (rec.result && rec.result.kind) === kind) &&
+      (!words.length || words.every((w) => recordText(rec).toLowerCase().includes(w))));
+  }
+
+  // ---- 書き出し ----
+  /** 書き出す JSON（写真は入れない。写真の数だけ書く）。 */
+  function toJson(recs) {
+    const list = recs.map((rec) => ({ id: rec.id, readAt: new Date(rec.at || 0).toISOString(), model: rec.model || "", photos: (rec.photoIds || []).length, memo: rec.memo || "", ...rec.result }));
+    return JSON.stringify({ app: "mojicame", version: APP_VERSION, exportedAt: new Date().toISOString(), records: list }, null, 2) + "\n";
+  }
+  /** CSV の 1 つの欄。読み取った文が = + - @ で始まると表計算ソフトが式として動かすので、頭に ' を付ける（数はそのまま）。 */
+  function csvCell(x) {
+    if (x === null || x === undefined) return "";
+    let s = String(x);
+    if (typeof x === "string" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  const CSV_HEAD = ["記録", "読み取った日時", "種類", "題", "店・施設", "住所", "日付", "時刻", "行の種類", "名前", "数量", "単価", "金額", "税率", "分類", "メモ"];
+  /** 書き出す CSV（Excel で文字化けしないよう、頭に BOM）。品は 1 行ずつ、合計・税・ポイントも 1 行ずつ、そのほかの項目も 1 行ずつ。 */
+  function toCsv(recs) {
+    const rows = [CSV_HEAD];
+    for (const rec of recs) {
+      const r = rec.result || normResult({});
+      const head = [rec.id, new Date(rec.at || 0).toISOString(), findKind(r.kind)[1], recordTitle(rec), r.place.name, r.place.address, r.date, r.time];
+      const row = (type, name, qty, unit, price, rate, cat, note) => rows.push([...head, type, name, qty, unit, price, rate, cat, note]);
+      for (const it of r.items) row("品", it.name, it.qty, it.unitPrice, it.price, it.taxRate, it.category, it.note);
+      const t = r.totals;
+      for (const [k, label] of [["subtotal", "小計"], ["discount", "値引き"], ["tax", "消費税"], ["total", "合計"], ["paid", "預かり"], ["change", "おつり"], ["pointsEarned", "付いたポイント"], ["pointsUsed", "使ったポイント"], ["pointsBalance", "ポイント残高"]]) {
+        if (t[k] !== null) row("合計", label, "", "", t[k], "", "", "");
+      }
+      for (const d of t.taxDetails) row("税", "消費税 " + d.rate, "", d.base, d.amount, d.rate, "", "");
+      if (t.payment) row("合計", "支払い", "", "", "", "", "", t.payment);
+      if (r.ingredients.length) row("成分", "原材料", "", "", "", "", "", r.ingredients.join("、"));
+      if (r.allergens.length) row("成分", "アレルゲン", "", "", "", "", "", r.allergens.join("、"));
+      for (const n of r.nutrition) row("成分", n.name, "", "", "", "", "栄養成分", n.amount);
+      for (const f of r.fields) row("項目", f.label, "", "", "", "", "", f.value);
+      if (rec.memo) row("項目", "自分のメモ", "", "", "", "", "", rec.memo);
+    }
+    return "﻿" + rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
+  }
+  /** 1 つの記録を、読める文に（コピー・共有用）。 */
+  function toText(rec) {
+    const r = rec.result || normResult({});
+    const L = [];
+    L.push("■ " + recordTitle(rec) + "（" + findKind(r.kind)[1] + "）");
+    if (r.summary) L.push(r.summary);
+    const p = r.place;
+    for (const [k, label] of [["name", "店・施設"], ["address", "住所"], ["phone", "電話"], ["hours", "営業時間"], ["url", "URL"]]) if (p[k]) L.push(label + ": " + p[k]);
+    if (r.date || r.time) L.push("日時: " + [r.date, r.time].filter(Boolean).join(" "));
+    if (r.items.length) {
+      L.push("", "【品】");
+      for (const it of r.items) L.push("- " + it.name + (it.qty !== null && it.qty !== 1 ? " ×" + it.qty : "") + (it.price !== null ? "　" + money(it.price, r.currency) : "") + (it.taxRate ? "（" + it.taxRate + "）" : "") + (it.note ? "　" + it.note : ""));
+    }
+    const t = r.totals;
+    const tl = [["subtotal", "小計"], ["discount", "値引き"], ["tax", "消費税"], ["total", "合計"], ["pointsEarned", "付いたポイント"], ["pointsUsed", "使ったポイント"], ["pointsBalance", "ポイント残高"]].filter(([k]) => t[k] !== null);
+    if (tl.length || t.taxDetails.length || t.payment) {
+      L.push("", "【合計】");
+      for (const [k, label] of tl) L.push(label + ": " + (k.startsWith("points") ? t[k] + " pt" : money(t[k], r.currency)));
+      for (const d of t.taxDetails) L.push("消費税 " + d.rate + ": " + (d.amount !== null ? money(d.amount, r.currency) : "") + (d.base !== null ? "（対象 " + money(d.base, r.currency) + "）" : ""));
+      if (t.payment) L.push("支払い: " + t.payment);
+    }
+    if (r.ingredients.length) L.push("", "【原材料】", r.ingredients.join("、"));
+    if (r.allergens.length) L.push("", "【アレルゲン】", r.allergens.join("、"));
+    if (r.nutrition.length) { L.push("", "【栄養成分】"); for (const n of r.nutrition) L.push(n.name + ": " + n.amount); }
+    if (r.fields.length) { L.push("", "【そのほか】"); for (const f of r.fields) L.push(f.label + ": " + f.value); }
+    if (rec.memo) L.push("", "【メモ】", rec.memo);
+    if (r.text) L.push("", "【全文】", r.text);
+    return L.join("\n") + "\n";
+  }
+  /** 書き出すファイルの名前（使えない文字を _ に）。 */
+  function fileName(base, ext) { return (String(base || "").replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 40) || "mojicame") + "." + ext; }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  // ---- 使った額の概算（ゲーム工房の #45 と同じ値段。100 万トークンあたりのドル。2026-12-03） ----
+  const PRICES = { "claude-haiku-5-5": [0.10, 0.50], "claude-sonnet-5-5": [2, 10], "claude-opus-5-5": [4, 20], "claude-fable-5-2": [8, 40] };
+  const PRICE_UNKNOWN = [8, 40];
+  function costOf(model, usage) {
+    const u = usage && typeof usage === "object" ? usage : {};
+    const n = (x) => (typeof x === "number" && isFinite(x) && x > 0 ? x : 0);
+    let p = PRICES[model] || PRICE_UNKNOWN;
+    const inT = n(u.input_tokens), cw = n(u.cache_creation_input_tokens), cr = n(u.cache_read_input_tokens), outT = n(u.output_tokens);
+    if (model === "claude-haiku-5-5" && inT + cw + cr > 100000) p = [0.50, 2.50];
+    return ((inT + cw * 1.25 + cr * 0.1) * p[0] + outT * p[1]) / 1e6;
+  }
+  function usd(x) { x = isFinite(x) && x > 0 ? x : 0; return "$" + (x < 1 ? x.toFixed(4) : x.toFixed(2)); }
+
+  /** 短い id（写真・記録）。 */
+  function newId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+
+  const api = {
+    APP_VERSION, parseSwVersion, shortVersion,
+    ENDPOINT, MAX_TOKENS, MAX_IMAGES, IMAGE_SIDE, MAX_WISH, DEFAULT_MODEL, MODELS, validModel, validKey, buildRequest, readReply, readJsonBlock,
+    KINDS, kindLabel, kindIcon, SYSTEM, readContent, amount, normResult, parseReply, itemsSum, checkSum, money,
+    recordTitle, recordDate, localDate, sortRecords, recordText, searchRecords,
+    toJson, toCsv, toText, csvCell, fileName, esc, PRICES, costOf, usd, newId
+  };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else root.CL_MOJI = api;
+})(typeof window !== "undefined" ? window : globalThis);
