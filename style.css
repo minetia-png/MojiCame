@@ -121,3 +121,44 @@ pre.raw.text { font-size: 14px; font-family: inherit; line-height: 1.6; }
   .recThumb { background: #232a52; }
   a { color: #74c0fc; }
 }
+
+/* ───── 見た目の仕上げ（Issue #81。機能と並びは変えない）─────
+   上の決まりは残し、どの画面にも同じように当てる決まり（キーの枠・押した手ごたえ・影）と、読みにくかった色の直しを足す。
+   --main 主役の色 / --main-ink 主役の色の字（暗い画面では明るい色）/ --main-ring 入力の欄を選んだときの輪 / --shadow 面の影 */
+:root {
+  --main: #3b5bdb; --main-ink: #2f44b0; --main-ring: rgba(59, 91, 219, .26);
+  --shadow: 0 1px 2px rgba(47, 68, 176, .08), 0 3px 10px rgba(47, 68, 176, .07);
+  accent-color: #3b5bdb;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --main-ink: #9fb2ff; --main-ring: rgba(159, 178, 255, .32); --shadow: 0 1px 2px rgba(0, 0, 0, .35), 0 3px 10px rgba(0, 0, 0, .3); }
+}
+/* キー（Tab）で選んだ所の枠と、入力の欄を選んだときの輪 */
+:where(button, a, summary, [tabindex]):focus-visible { outline: 2px solid var(--main-ink); outline-offset: 2px; }
+.tabs button:focus-visible { outline-color: #fff; outline-offset: -3px; }
+:where(input, textarea, select):focus { outline: 2px solid transparent; border-color: var(--main); box-shadow: 0 0 0 3px var(--main-ring); }
+/* 押した手ごたえ（少し縮む）と、ポインターを置いたときの枠（PC） */
+button { transition: transform .06s ease-out, background-color .12s, border-color .12s, box-shadow .12s; -webkit-tap-highlight-color: transparent; }
+:where(button):where(:not(:disabled)):active { transform: scale(.97); }
+@media (hover: hover) and (pointer: fine) {
+  :where(button):where(:not(:disabled)):hover { border-color: var(--main); }
+  .tabs button:not(.on):hover { background: rgba(255, 255, 255, .12); }
+}
+@media (prefers-reduced-motion: reduce) { button { transition: none; } }
+/* 主な操作（読み取る・選んだ札）と面（記録の一覧・表・生の文）に影 */
+button.primary, .chip.on { box-shadow: 0 2px 6px rgba(59, 91, 219, .3); }
+.recList button, table.items, table.totals, pre.raw { box-shadow: var(--shadow); }
+/* 下のタブ: 選んだタブは下の角を丸めて、上の中身から下がった札に見せる */
+.tabs { box-shadow: 0 -2px 10px rgba(0, 0, 0, .1); }
+.tabs button.on { border-radius: 0 0 14px 14px; }
+/* 設定: 見出しごとに細い線で区切る */
+#settingsView h2 { padding-top: 16px; border-top: 1px solid #dde3f7; }
+#settingsView h2:first-child { padding-top: 0; border-top: 0; margin-top: 8px; }
+/* 白い地のボタン（写真の ✕・大きく見る窓の「閉じる」）は字を濃い色に（暗い画面では、白い地に明るい字で読めなかった） */
+.trayDel, .viewer button { color: #1f2440; }
+@media (prefers-color-scheme: dark) {
+  #settingsView h2 { border-top-color: #2a3160; }
+  /* 暗い画面で沈んでいた字と線 */
+  .error, button.danger { color: #ffa8a8; }
+  button.danger { border-color: #7a3440; }
+}
