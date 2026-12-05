@@ -39,8 +39,9 @@
       const t = d.transaction(store, mode);
       const r = fn(t.objectStore(store));
       t.oncomplete = () => resolve(r && "result" in r ? r.result : undefined);
-      t.onerror = () => reject(t.error);
-      t.onabort = () => reject(t.error);
+      // 1 つの書き込みが失敗したときは t.error がまだ null のことがある。null で断ると、知らせが「null」になる（#82）
+      t.onerror = (ev) => reject(t.error || (ev && ev.target && ev.target.error) || new Error("この端末に書き込めませんでした（IndexedDB）"));
+      t.onabort = () => reject(t.error || new Error("この端末への書き込みが取り消されました（IndexedDB）"));
     });
   }
   const keyOf = (store, v, k) => (store === "kv" ? k : v.id);
@@ -127,7 +128,7 @@
     const v = await res.json().catch(() => ({}));
     if (res.ok && v.usage) {
       spend = { usd: spend.usd + C.costOf(r.body.model, v.usage), calls: spend.calls + 1 };
-      await put("kv", spend, "spend");
+      await put("kv", spend, "spend").catch(() => {});   // 使った額を残せなくても、届いた返事は捨てない（#82）
     }
     if (!res.ok) throw new Error("AI の返事がエラーでした（" + res.status + "）: " + ((v.error && v.error.message) || "（説明なし）"));
     const rep = C.readReply(v);
@@ -180,6 +181,7 @@
   $("tray").addEventListener("click", (e) => {
     const b = e.target.closest("[data-unstage]");
     if (b) {
+      if (busy) return;   // 読み取りの間は外さない（送った写真の URL を捨てると、記録の小さい絵が出なくなる。#82）
       const s = staged.find((x) => x.id === b.dataset.unstage);
       if (s) URL.revokeObjectURL(s.url);
       staged = staged.filter((x) => x.id !== b.dataset.unstage);
@@ -221,18 +223,20 @@
     const tick = setInterval(() => { $("readMsg").textContent = "🤖 読み取っています… " + Math.round((Date.now() - t0) / 1000) + " 秒"; }, 500);
     try {
       const wish = $("wish").value;
-      const result = await readPhotos(staged.map((s) => s.blob), ui.kind, wish);
+      // 送る写真と種類は、押したときのものを覚える（読み取りを待つ間に足した写真・変えた種類が、読んでいないのにこの記録へ入らないように。#82）
+      const batch = staged.slice(), kind = ui.kind;
+      const result = await readPhotos(batch.map((s) => s.blob), kind, wish);
       const photoIds = [];
-      for (const s of staged) {
+      for (const s of batch) {
         const ph = { id: C.newId(), blob: s.blob, at: Date.now() };
         await put("photos", ph);
         urlCache.set(ph.id, s.url);
         photoIds.push(ph.id);
       }
-      const rec = { id: C.newId(), at: Date.now(), kind: ui.kind, wish: wish.trim(), model: settings.model, photoIds, result, memo: "" };
+      const rec = { id: C.newId(), at: Date.now(), kind, wish: wish.trim(), model: settings.model, photoIds, result, memo: "" };
       records.push(rec);
       await put("records", rec);
-      staged = [];
+      staged = staged.filter((s) => !batch.includes(s));   // 待つ間に足した写真は、次に読み取る分として残す
       $("wish").value = "";
       $("readMsg").textContent = "";
       ui.open = rec.id;
@@ -405,7 +409,9 @@
       const blobs = [];
       for (const id of rec.photoIds || []) { const p = await get("photos", id); if (p && p.blob) blobs.push(p.blob); }
       const kind = $("redoKind").value;
-      rec.result = await readPhotos(blobs, kind, rec.wish);
+      const result = await readPhotos(blobs, kind, rec.wish);
+      if (!records.includes(rec)) return;   // 待つ間に消した記録は、書き戻さない（写真の無い記録が読み直しで戻ってくるため。#82）
+      rec.result = result;
       rec.kind = kind;
       rec.model = settings.model;
       rec.at = Date.now();
@@ -417,6 +423,7 @@
     } finally {
       busy = false;
       $("redo").disabled = false;
+      if (ui.tab === "read") renderRead();   // 待つ間に「よみとる」へ移っていたら、押せなくしたボタンを戻す（#82）
     }
   });
 
@@ -536,9 +543,35 @@
     img.src = "icon.svg";
   }
 
+  // ---- 新しい版を自分で見つける（#88。ゲーム工房と同じ形）----
+  // iPhone のホーム画面から開いた app は、裏から戻るだけでページを読み直さないので、新しい版を見に行くきっかけが無い。
+  // 開いたとき・表に戻ったときに自分の sw.js を見に行き（同じ住所だけ）、新しい Service Worker に入れ替わったら「更新」のボタンを出す。
+  // 使っている途中で勝手に開き直さないよう、開き直すのはボタンを押したときだけ。
+  function showUpdateBar() {
+    if (document.getElementById("updateBar")) return;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.id = "updateBar";
+    b.className = "updateBar";
+    b.textContent = "🆕 新しい版があります。押すと更新します";
+    b.addEventListener("click", () => location.reload());
+    document.body.appendChild(b);
+  }
+  function watchUpdate() {
+    if (!("serviceWorker" in navigator) || location.protocol === "file:") return;
+    const sw = navigator.serviceWorker;
+    let had = !!sw.controller;   // はじめて入れたときの入れ替わりでは知らせない
+    sw.addEventListener("controllerchange", () => { if (had) showUpdateBar(); had = true; });
+    sw.register("sw.js").then((reg) => {
+      const look = () => { if (document.visibilityState === "visible") reg.update().catch(() => {}); };
+      document.addEventListener("visibilitychange", look);
+      window.addEventListener("pageshow", look);
+    }).catch(() => {});
+  }
+
   // ---- はじめ ----
   async function start() {
-    if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js").catch(() => {});
+    watchUpdate();
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});   // 写真を勝手に消されにくくする
     touchIcon();
     const s = await get("kv", "settings").catch(() => null);
