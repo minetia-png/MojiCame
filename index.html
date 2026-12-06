@@ -23,22 +23,29 @@
     <!-- よみとる: 写真を撮る・読み込む → 種類を選ぶ → 読み取る -->
     <section id="readView" class="view" data-screen="moji.read">
       <h1 class="appName"><img src="icon.svg" alt="" width="28" height="28"> モジカメ <small>写真の文字を、表にして残す</small></h1>
-      <div class="tray" id="tray" aria-label="読み取る写真"></div>
-      <div class="row pickRow">
-        <button type="button" id="camBtn" class="big">📷 撮る</button>
-        <button type="button" id="fileBtn" class="big">🖼️ 読み込む</button>
+      <!-- スマホは上から順に 1 列。PC（幅 900px 以上）は左＝写真、右＝種類と「読み取る」の 2 列（#85。style.css の最後） -->
+      <div class="readCols">
+        <div class="readPhotos">
+          <div class="tray" id="tray" aria-label="読み取る写真"></div>
+          <div class="row pickRow">
+            <button type="button" id="camBtn" class="big">📷 撮る</button>
+            <button type="button" id="fileBtn" class="big">🖼️ 読み込む</button>
+          </div>
+          <p class="note" id="trayNote"></p>
+        </div>
+        <div class="readOpts">
+          <h2>何の写真？</h2>
+          <div class="chips" id="kindChips" role="radiogroup" aria-label="写真の種類"></div>
+          <details class="wishBox">
+            <summary>✏️ とくにほしい情報（書かなくてよい）</summary>
+            <textarea id="wish" rows="2" maxlength="1000" placeholder="例: アレルゲンだけ／税込の値段" aria-label="とくにほしい情報"></textarea>
+          </details>
+          <button type="button" id="readBtn" class="primary wide">🔎 読み取る</button>
+          <p id="readMsg" class="note" role="status"></p>
+          <p id="readErr" class="error" role="alert"></p>
+          <p class="note" id="keyHint" hidden>🔑 先に ⚙️ 設定で Claude の API キーを入れてください。</p>
+        </div>
       </div>
-      <p class="note" id="trayNote"></p>
-      <h2>何の写真？</h2>
-      <div class="chips" id="kindChips" role="radiogroup" aria-label="写真の種類"></div>
-      <details class="wishBox">
-        <summary>✏️ とくにほしい情報（書かなくてよい）</summary>
-        <textarea id="wish" rows="2" maxlength="1000" placeholder="例: アレルゲンだけ／税込の値段" aria-label="とくにほしい情報"></textarea>
-      </details>
-      <button type="button" id="readBtn" class="primary wide">🔎 読み取る</button>
-      <p id="readMsg" class="note" role="status"></p>
-      <p id="readErr" class="error" role="alert"></p>
-      <p class="note" id="keyHint" hidden>🔑 先に ⚙️ 設定で Claude の API キーを入れてください。</p>
     </section>
 
     <!-- きろく: 一覧と、1 つの記録（原画像と読み取った中身を並べる） -->

@@ -7,7 +7,7 @@
   "use strict";
 
   // アプリのバージョン。sw.js の VERSION と同じ文字にする（テストで確かめる）。中身を変えたら両方を上げる。
-  const APP_VERSION = "crypto_lab_mojicame-v2";
+  const APP_VERSION = "crypto_lab_mojicame-v6";
   function parseSwVersion(text) {
     const m = /const VERSION = "([^"]+)"/.exec(String(text || ""));
     return m ? m[1] : null;
@@ -89,14 +89,20 @@
     '"date":"YYYY-MM-DD か空","time":"HH:MM か空","currency":"JPY など",',
     '"items":[{"name":"商品名・料理名","qty":1,"unitPrice":100,"price":100,"taxRate":"8% か 10% か空","category":"分類（飲み物・前菜など）","note":"説明・割引・軽減税率の印など"}],',
     '"totals":{"subtotal":null,"tax":null,"taxDetails":[{"rate":"8%","base":null,"amount":null}],"discount":null,"total":null,"pointsEarned":null,"pointsUsed":null,"pointsBalance":null,"payment":"現金・カードなど","paid":null,"change":null},',
-    '"ingredients":["原材料を書いてある順に"],"allergens":["アレルゲン"],"nutrition":[{"name":"エネルギー","amount":"123kcal"}],',
-    '"fields":[{"label":"ほかに読み取れた項目の名前（説明文・注意書き・賞味期限・内容量・登録番号など）","value":"中身"}],',
+    '"ingredients":[{"name":"原材料の名前（書いてある順に 1 つずつ）","sub":["括弧の中の原材料を順に 1 つずつ"],"note":"原産地・製造など、原材料でない添え書き"}],',
+    '"additives":[{"name":"添加物の名前","sub":["括弧の中（用途名のあとの物質名など）"],"note":""}],',
+    '"allergens":["アレルゲン"],"nutrition":[{"name":"エネルギー","amount":"123kcal"}],',
+    '"fields":[{"label":"ほかに読み取れた項目の名前（説明文・注意書き・使い方・賞味期限・内容量・登録番号など）","value":"中身（元の文のまま）","list":["中身を分けたもの（並び・要点）。分けられなければ空"]}],',
     '"text":"写っている文字の全文（上から順に。改行は \\n）","warnings":["読めなかった所・自信のない所"]}',
     "決まり:",
     "- 金額・数量・ポイントは数（カンマや ¥ や 円 を外す）。値引きは負の数。読めない数は null。",
     "- 書いていないことを作らない。推し量った所は warnings に書く。",
     "- メニューは料理ごとに items に入れ、分類（前菜・飲み物など）は category に書く。値段が複数（S・M・L など）あるときは note に書き、price はいちばん小さいもの。",
     "- 成分表示は、原材料を ingredients、アレルゲンを allergens、栄養成分表示を nutrition に入れ、内容量・賞味期限・保存方法・製造者などは fields に入れる。",
+    "- 原材料は 1 つの長い文にしない。「、」「，」「,」で区切られた 1 つずつを ingredients の 1 つにし、括弧の中の原材料は sub に 1 つずつ入れる（その中にさらに括弧があれば、括弧ごと 1 つの文字にする）。",
+    "- 「／」より後ろ・「添加物」の欄にあるものは additives に、同じ形で入れる。「（一部に小麦・乳成分を含む）」のような書き方は allergens に 1 つずつ入れる。",
+    "- 説明文・注意書き・使い方・特長などの長い文は、見出しごとに fields の 1 つにし、value に元の文、list に短く分けた要点（1 つに 1 つの事柄）を順に入れる。",
+    "- 「、」「，」「,」や「・」で項目が並んでいるだけの値（対応機種・色・付属品・材質など）も、list に 1 つずつ分ける。短い 1 つの値なら list は空にする。",
     "- 看板・掲示は、題を title、説明文や注意書きを fields に入れる。",
     "- レシートの軽減税率の印（※・★ など）は、その商品の taxRate を 8% にする。インボイスの登録番号（T と 13 桁）は fields に入れる。",
     "- クレジットカードの番号・会員番号・電話番号のうち人のものは、下 4 桁だけを残し、ほかを * にする。店の電話・住所はそのまま。",
@@ -139,11 +145,96 @@
   }
   const obj = (x) => (x && typeof x === "object" && !Array.isArray(x) ? x : {});
   const arr = (x, n) => (Array.isArray(x) ? x.slice(0, n) : []);
+  /** 長い文の空白をそろえる（行末の空白を外し、3 つ以上続く改行は 1 行あけに）。 */
+  function tidy(s, max) { return typeof s === "string" ? s.replace(/[ \t　]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim().slice(0, max) : str(s, max); }
+
+  // ---- 並びを分ける（#118）: AI が分けなかった・前の版で残した長い並びを、この端末で分ける ----
+  const OPEN = "（(［[【", CLOSE = "）)］]】";
+  /** 括弧の外の区切り（、，, と、sep に入れた文字）で分ける。数の中のカンマ（1,000）では分けない。 */
+  function splitTop(s, sep) {
+    s = String(s || "");
+    const seps = "、，," + (sep || "");
+    const out = [];
+    let depth = 0, cur = "";
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (OPEN.includes(c)) depth++;
+      else if (CLOSE.includes(c)) depth = Math.max(0, depth - 1);
+      if (depth === 0 && seps.includes(c) && !(c === "," && /\d/.test(s[i - 1] || "") && /\d/.test(s[i + 1] || ""))) { out.push(cur); cur = ""; continue; }
+      cur += c;
+    }
+    out.push(cur);
+    return out.map((x) => x.trim()).filter(Boolean);
+  }
+  /** 1 つの原材料。"チョコレート（砂糖、カカオマス）" は名前と中身（sub）に分ける。 */
+  function normIngredient(x) {
+    if (typeof x === "string") x = { name: x };
+    x = obj(x);
+    let name = str(x.name, 200), sub = arr(x.sub, 60).map((s) => str(s, 200)).filter(Boolean);
+    const note = str(x.note, 200);
+    // 最初の開き括弧と対になる閉じ括弧が、いちばん後ろにあるときだけ分ける（"A（B）（C）" は分けない）
+    let a = -1;
+    for (let i = 0; i < name.length; i++) if (OPEN.includes(name[i])) { a = i; break; }
+    if (a >= 0 && !sub.length && CLOSE.includes(name.slice(-1))) {
+      let depth = 0, end = -1;
+      for (let i = a; i < name.length; i++) {
+        if (OPEN.includes(name[i])) depth++;
+        else if (CLOSE.includes(name[i]) && --depth === 0) { end = i; break; }
+      }
+      if (end === name.length - 1) {
+        const head = name.slice(0, a).trim(), inner = name.slice(a + 1, -1).trim();
+        if (!head) name = inner;                                     // "（一部に小麦を含む）" だけのとき
+        else { name = head; sub = splitTop(inner); }
+      }
+    }
+    return { name, sub, note };
+  }
+  /** 括弧の外の ／（と数の間でない /）で、前と後ろに分ける。 */
+  function splitSlash(s) {
+    const out = [];
+    let depth = 0, cur = "";
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (OPEN.includes(c)) depth++;
+      else if (CLOSE.includes(c)) depth = Math.max(0, depth - 1);
+      if (depth === 0 && (c === "／" || (c === "/" && !(/\d/.test(s[i - 1] || "") && /\d/.test(s[i + 1] || ""))))) { out.push(cur); cur = ""; continue; }
+      cur += c;
+    }
+    out.push(cur);
+    return out;
+  }
+  /** 原材料の並び。長い 1 つの文で来ても、括弧の外の 、 で分け、／ より後ろは添加物にする。 */
+  function normIngredients(list) {
+    const main = [], add = [];
+    for (const x of arr(list, 200)) {
+      if (typeof x !== "string") { main.push(normIngredient(x)); continue; }
+      splitSlash(x).forEach((half, k) => splitTop(half).forEach((p) => (k ? add : main).push(normIngredient(p))));
+    }
+    const ok = (i) => i.name;
+    return { main: main.filter(ok).slice(0, 200), add: add.filter(ok).slice(0, 100) };
+  }
+  /** 原材料を 1 行の文に（書き出し・探す用）。 */
+  function ingredientLine(i) { return i.name + (i.sub.length ? "（" + i.sub.join("、") + "）" : "") + (i.note ? " " + i.note : ""); }
+
+  /** 項目（fields）の見せ方を決める。tags＝短い物の並び、points＝要点の箇条、text＝文のまま（short は 1 行の短い値）。 */
+  function fieldView(f) {
+    const list = (f.list || []).filter(Boolean);
+    const v = String(f.value || "");
+    const shortAll = (ps, n) => ps.every((p) => p.length <= n);
+    if (list.length >= 2) return { mode: shortAll(list, 16) ? "tags" : "points", parts: list };
+    const parts = splitTop(v);
+    if (parts.length >= 3 && !/[。．]/.test(v) && shortAll(parts, 24)) return { mode: "tags", parts };
+    // 文が 3 つ以上か、長い（80 字より多い）2 文以上の説明は、1 文ずつの箇条にする
+    const sents = (v.match(/[^。！？!?\n]+[。！？!?]?/g) || []).map((s) => s.trim()).filter(Boolean);
+    if (sents.length >= 3 || (sents.length >= 2 && v.length > 80)) return { mode: "points", parts: sents };
+    return { mode: v.length <= 40 && !v.includes("\n") ? "short" : "text", parts: [v] };
+  }
 
   /** AI の返事を、画面と書き出しで使う形にそろえる。変な値は捨てる。 */
   function normResult(v) {
     v = obj(v);
     const pl = obj(v.place), t = obj(v.totals);
+    const ingr = normIngredients(v.ingredients);
     return {
       kind: KIND_IDS.includes(v.kind) && v.kind !== "auto" ? v.kind : "other",
       title: str(v.title, 120),
@@ -162,11 +253,16 @@
         pointsEarned: amount(t.pointsEarned), pointsUsed: amount(t.pointsUsed), pointsBalance: amount(t.pointsBalance),
         payment: str(t.payment, 60), paid: amount(t.paid), change: amount(t.change)
       },
-      ingredients: arr(v.ingredients, 200).map((s) => str(s, 200)).filter(Boolean),
+      ingredients: ingr.main,
+      additives: ingr.add.concat(normIngredients(v.additives).main).slice(0, 100),
       allergens: arr(v.allergens, 60).map((s) => str(s, 60)).filter(Boolean),
       nutrition: arr(v.nutrition, 40).map((n) => ({ name: str(obj(n).name, 60), amount: str(obj(n).amount, 60) })).filter((n) => n.name),
-      fields: arr(v.fields, 80).map((f) => ({ label: str(obj(f).label, 80), value: str(obj(f).value, 2000) })).filter((f) => f.label && f.value),
-      text: typeof v.text === "string" ? v.text.trim().slice(0, 20000) : "",
+      fields: arr(v.fields, 80).map((f) => {
+        f = obj(f);
+        const list = arr(f.list, 60).map((s) => str(s, 300)).filter(Boolean);
+        return { label: str(f.label, 80), value: tidy(f.value, 2000) || list.join("、"), list };
+      }).filter((f) => f.label && f.value),
+      text: tidy(v.text, 20000),
       warnings: arr(v.warnings, 20).map((s) => str(s, 300)).filter(Boolean)
     };
   }
@@ -221,7 +317,7 @@
   function recordText(rec) {
     const r = rec.result || {};
     return [recordTitle(rec), r.summary, r.place && Object.values(r.place).join(" "), (r.items || []).map((i) => i.name + " " + i.category + " " + i.note).join(" "),
-      (r.ingredients || []).join(" "), (r.allergens || []).join(" "), (r.fields || []).map((f) => f.label + " " + f.value).join(" "), r.text, rec.memo].filter(Boolean).join("\n");
+      (r.ingredients || []).concat(r.additives || []).map(ingredientLine).join(" "), (r.allergens || []).join(" "), (r.fields || []).map((f) => f.label + " " + f.value).join(" "), r.text, rec.memo].filter(Boolean).join("\n");
   }
   /** 種類（all なら全部）とキーワード（空白で区切ると全部を含むもの）で探す。 */
   function searchRecords(list, q, kind) {
@@ -258,7 +354,10 @@
       }
       for (const d of t.taxDetails) row("税", "消費税 " + d.rate, "", d.base, d.amount, d.rate, "", "");
       if (t.payment) row("合計", "支払い", "", "", "", "", "", t.payment);
-      if (r.ingredients.length) row("成分", "原材料", "", "", "", "", "", r.ingredients.join("、"));
+      // 原材料・添加物は 1 つずつ 1 行（括弧の中は メモ に）。表計算ソフトで並べ替え・数えやすいように（#118）
+      for (const [list, cat] of [[r.ingredients, "原材料"], [r.additives, "添加物"]]) {
+        for (const i of list) row("成分", i.name, "", "", "", "", cat, [i.sub.join("、"), i.note].filter(Boolean).join(" "));
+      }
       if (r.allergens.length) row("成分", "アレルゲン", "", "", "", "", "", r.allergens.join("、"));
       for (const n of r.nutrition) row("成分", n.name, "", "", "", "", "栄養成分", n.amount);
       for (const f of r.fields) row("項目", f.label, "", "", "", "", "", f.value);
@@ -287,10 +386,18 @@
       for (const d of t.taxDetails) L.push("消費税 " + d.rate + ": " + (d.amount !== null ? money(d.amount, r.currency) : "") + (d.base !== null ? "（対象 " + money(d.base, r.currency) + "）" : ""));
       if (t.payment) L.push("支払い: " + t.payment);
     }
-    if (r.ingredients.length) L.push("", "【原材料】", r.ingredients.join("、"));
+    if (r.ingredients.length) L.push("", "【原材料】", r.ingredients.map(ingredientLine).join("、"));
+    if (r.additives.length) L.push("", "【添加物】", r.additives.map(ingredientLine).join("、"));
     if (r.allergens.length) L.push("", "【アレルゲン】", r.allergens.join("、"));
     if (r.nutrition.length) { L.push("", "【栄養成分】"); for (const n of r.nutrition) L.push(n.name + ": " + n.amount); }
-    if (r.fields.length) { L.push("", "【そのほか】"); for (const f of r.fields) L.push(f.label + ": " + f.value); }
+    if (r.fields.length) {
+      L.push("", "【そのほか】");
+      for (const f of r.fields) {
+        const fv = fieldView(f);
+        if (fv.mode === "points") { L.push(f.label + ":"); for (const p of fv.parts) L.push("  ・" + p); }
+        else L.push(f.label + ": " + (fv.mode === "tags" ? fv.parts.join("、") : f.value));
+      }
+    }
     if (rec.memo) L.push("", "【メモ】", rec.memo);
     if (r.text) L.push("", "【全文】", r.text);
     return L.join("\n") + "\n";
@@ -322,6 +429,7 @@
     APP_VERSION, parseSwVersion, shortVersion,
     ENDPOINT, MAX_TOKENS, MAX_IMAGES, IMAGE_SIDE, MAX_WISH, DEFAULT_MODEL, MODELS, validModel, validKey, buildRequest, readReply, readJsonBlock,
     KINDS, kindLabel, kindIcon, SYSTEM, readContent, amount, normResult, parseReply, itemsSum, checkSum, money,
+    splitTop, normIngredient, normIngredients, ingredientLine, fieldView,
     recordTitle, recordDate, localDate, sortRecords, recordText, searchRecords,
     toJson, toCsv, toText, csvCell, fileName, esc, PRICES, costOf, usd, newId
   };

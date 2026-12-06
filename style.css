@@ -71,10 +71,9 @@ main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 .resHead h2 { margin: 6px 0 4px; font-size: 20px; }
 .resHead p { margin: 0; color: #3d4466; }
 .kindTag { display: inline-block; font-size: 12px; background: #e7ebfb; color: #2f44b0; border-radius: 99px; padding: 2px 10px; }
-.basics, .fields { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 10px 0; font-size: 14px; }
+.basics { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 10px 0; font-size: 14px; }
 .basics dt { text-align: center; }
-.basics dd, .fields dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.fields dt { color: #5c6385; font-size: 13px; }
+.basics dd { margin: 0; white-space: pre-line; overflow-wrap: anywhere; }
 table.items, table.totals { width: 100%; border-collapse: collapse; font-size: 14px; background: #fff; border-radius: 10px; overflow: hidden; }
 .items th, .items td, .totals th, .totals td { padding: 6px 8px; border-bottom: 1px solid #e7ebfb; text-align: left; vertical-align: top; }
 .items thead th { background: #eef1fd; font-size: 12px; color: #5c6385; }
@@ -162,3 +161,78 @@ button.primary, .chip.on { box-shadow: 0 2px 6px rgba(59, 91, 219, .3); }
   .error, button.danger { color: #ffa8a8; }
   button.danger { border-color: #7a3440; }
 }
+
+/* ───── PC とスマホのレイアウト（Issue #85）─────
+   スマホ（縦）: 上の決まりのまま（1 列・タブは下）。HTML は同じで、幅で切り替える。
+   PC（幅 900px 以上）と横向きのスマホ（高さ 520px 以下）: タブを左の縦の帯にして、中身の縦を広く使う。
+   PC（幅 900px 以上）: さらに、よみとるを 2 列（左＝写真の皿と「撮る」「読み込む」、右＝種類・ほしい情報・「読み取る」）、
+   きろくの一覧をカードの並びにする。1 つの記録（左に写真・右に中身）は上の決まりのまま。設定は読みやすい幅（640px）のまま真ん中に置く。 */
+@media (min-width: 900px), (orientation: landscape) and (max-height: 520px) {
+  body { display: grid; grid-template-columns: 84px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .tabs { grid-column: 1; grid-row: 1; flex-direction: column; overflow-y: auto; box-shadow: 2px 0 10px rgba(0, 0, 0, .1);
+          padding: 8px 0 env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  .tabs button { flex: none; min-height: 68px; padding: 8px 2px; }
+  .tabs button.on { border-radius: 14px 0 0 14px; }
+  .tabs .tabName { font-size: 12px; }
+  main { grid-column: 2; grid-row: 1; min-height: 0; padding-right: env(safe-area-inset-right); }
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  .tabs { padding-top: 0; }
+  .tabs button { min-height: 52px; padding: 4px 2px; }
+  .tabs .tabName { font-size: 10px; }
+}
+@media (min-width: 900px) {
+  .view { padding: 16px 32px 32px; }
+  /* よみとる: 左＝写真、右＝種類と「読み取る」（右は動かしても残る） */
+  #readView { max-width: 1100px; }
+  .readCols { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); column-gap: 32px; align-items: start; }
+  .readOpts { position: sticky; top: 8px; }
+  .readOpts h2:first-child { margin-top: 0; }
+  .tray { flex-wrap: wrap; overflow-x: visible; min-height: 320px; align-content: center; justify-content: center; padding: 12px; }
+  .trayItem img { height: 190px; }
+  /* きろく: 一覧はカードの並び。探す欄は横いっぱいに伸ばさない */
+  #listBox > .row:first-child { max-width: 760px; }
+  .recList { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+  .recList li.note { grid-column: 1 / -1; }
+  .recList button { margin-bottom: 0; height: 100%; }
+}
+
+/* ───── 読み取った中身を詰めて見せる（Issue #118）─────
+   長い並びを 1 段落・1 行ずつの表にすると、空白が多く縦に長くなるので、
+   原材料は札を折り返して並べ、栄養成分と短い項目は小さな札を横に並べ、長い説明は要点の箇条にする。 */
+#resultBody h3 { margin: 14px 0 6px; }
+#resultBody h4 { margin: 8px 0 4px; }
+.ingr { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 6px; font-size: 14px; line-height: 1.45; counter-reset: ingr; }
+.ingr li { counter-increment: ingr; background: #fff; border: 1px solid #e0e5fa; border-radius: 8px; padding: 2px 8px; max-width: 100%; overflow-wrap: anywhere; }
+.ingr li::before { content: counter(ingr); font-size: 10px; color: #8a91b4; margin-right: 4px; vertical-align: 1px; }
+.ingr b { font-weight: 600; }
+.ingr small { color: #5c6385; font-size: 12px; }
+.ingr .inote { margin-left: 4px; font-style: italic; }
+.nutri { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 132px), 1fr)); gap: 4px; font-size: 13px; }
+.nutri div, .fld { background: #fff; border: 1px solid #e0e5fa; border-radius: 8px; padding: 4px 8px; min-width: 0; }
+.nutri div { display: flex; justify-content: space-between; gap: 6px; align-items: baseline; }
+.nutri span { color: #5c6385; overflow-wrap: anywhere; }
+.nutri b { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: 4px; font-size: 14px; margin: 0; }
+.fld { display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; }
+.fld.wide { grid-column: 1 / -1; display: block; }
+.fl { color: #5c6385; font-size: 12px; }
+.fld.wide .fl { display: block; font-weight: 700; margin-bottom: 2px; }
+.fv { overflow-wrap: anywhere; white-space: pre-line; margin: 0; line-height: 1.55; }
+.ftags { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; }
+.ftags span { background: #eef1fd; border-radius: 99px; padding: 1px 9px; font-size: 13px; }
+.pts { margin: 0; padding-left: 1.2em; line-height: 1.55; }
+.pts li + li { margin-top: 2px; }
+.totals th, .totals td { padding-top: 5px; padding-bottom: 5px; }
+@media (min-width: 900px) {
+  /* 長いレシートの写真で左の列が下まで伸びないよう、写真は画面の高さに収めて、その中で送る */
+  .photos { max-height: calc(100vh - 48px); overflow-y: auto; }
+}
+@media (prefers-color-scheme: dark) {
+  .ingr li, .nutri div, .fld { background: #1b2040; border-color: #313866; }
+  .ingr small, .nutri span, .fl { color: #a6aed6; }
+  .ftags span { background: #232a52; }
+}
+
+/* 新しい版の知らせ（#88）: 新しい Service Worker に入れ替わったら上に出す。押すと開き直す */
+.updateBar { position: fixed; top: calc(8px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 60; width: auto; max-width: calc(100% - 24px); margin: 0; padding: 10px 16px; border: 0; border-radius: 999px; background: #3b5bdb; color: #fff; font: inherit; font-weight: 700; box-shadow: 0 4px 14px rgba(0, 0, 0, .35); }
