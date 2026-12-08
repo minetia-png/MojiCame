@@ -296,14 +296,15 @@
 
   // ---- きろく（1 つの記録）: 左に元の写真、右に読み取った中身 ----
   const openRec = () => records.find((r) => r.id === ui.open) || null;
-  const MODES = [["struct", "🧩 表"], ["text", "📝 全文"], ["json", "{ } JSON"]];
+  // 📝 テキストは、書き出し・📋 写す と同じ整えた文（C.toText。いちばん下に【全文】＝写っている文字の書き起こし。#123）
+  const MODES = [["struct", "🧩 表"], ["text", "📝 テキスト"], ["json", "{ } JSON"]];
   async function renderDetail() {
     const rec = openRec();
     if (!rec) { ui.open = null; renderList(); return; }
     $("modeChips").innerHTML = chipsHtml(MODES, ui.mode, "data-mode");
     const r = rec.result;
     $("resultBody").innerHTML = ui.mode === "json" ? '<pre class="raw">' + esc(JSON.stringify(r, null, 2)) + "</pre>"
-      : ui.mode === "text" ? (r.text ? '<pre class="raw text">' + esc(r.text) + "</pre>" : '<p class="note">（全文はありません）</p>')
+      : ui.mode === "text" ? '<pre class="raw text">' + esc(C.toText(rec)) + "</pre>"
       : resultHtml(rec);
     $("memo").value = rec.memo || "";
     $("redoKind").innerHTML = C.KINDS.map((k) => '<option value="' + k[0] + '">' + esc(k[2] + " " + k[1]) + "</option>").join("");
@@ -392,6 +393,7 @@
     if (!rec) return;
     rec.memo = $("memo").value.trim().slice(0, 2000);
     await put("records", rec);
+    if (ui.mode === "text") await renderDetail();   // 📝 テキストには【メモ】も出るので、描き直す（#123）
     $("detailMsg").textContent = "📝 メモを残しました";
   });
   $("delRec").addEventListener("click", async () => {

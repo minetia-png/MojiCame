@@ -7,7 +7,7 @@
   "use strict";
 
   // アプリのバージョン。sw.js の VERSION と同じ文字にする（テストで確かめる）。中身を変えたら両方を上げる。
-  const APP_VERSION = "crypto_lab_mojicame-v6";
+  const APP_VERSION = "crypto_lab_mojicame-v7";
   function parseSwVersion(text) {
     const m = /const VERSION = "([^"]+)"/.exec(String(text || ""));
     return m ? m[1] : null;
@@ -365,41 +365,59 @@
     }
     return "﻿" + rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
   }
-  /** 1 つの記録を、読める文に（コピー・共有用）。 */
+  /** 1 つの記録を、読める文に（📝 テキストの見せ方・コピー・共有用）。
+   *  節ごとに 1 行あけ、品は分類ごと、原材料・添加物は番号つきで 1 つ 1 行、長い説明は箇条にする（#123）。 */
   function toText(rec) {
     const r = rec.result || normResult({});
     const L = [];
+    const sec = (name, n) => L.push("", "【" + name + "】" + (n ? "（" + n + "）" : ""));
     L.push("■ " + recordTitle(rec) + "（" + findKind(r.kind)[1] + "）");
     if (r.summary) L.push(r.summary);
     const p = r.place;
-    for (const [k, label] of [["name", "店・施設"], ["address", "住所"], ["phone", "電話"], ["hours", "営業時間"], ["url", "URL"]]) if (p[k]) L.push(label + ": " + p[k]);
-    if (r.date || r.time) L.push("日時: " + [r.date, r.time].filter(Boolean).join(" "));
+    const basics = [["店・施設", p.name !== recordTitle(rec) ? p.name : ""], ["住所", p.address], ["電話", p.phone], ["営業時間", p.hours], ["URL", p.url], ["日時", [r.date, r.time].filter(Boolean).join(" ")]].filter((x) => x[1]);
+    if (basics.length) { L.push(""); for (const [label, v] of basics) L.push(label + ": " + v); }
     if (r.items.length) {
-      L.push("", "【品】");
-      for (const it of r.items) L.push("- " + it.name + (it.qty !== null && it.qty !== 1 ? " ×" + it.qty : "") + (it.price !== null ? "　" + money(it.price, r.currency) : "") + (it.taxRate ? "（" + it.taxRate + "）" : "") + (it.note ? "　" + it.note : ""));
-    }
-    const t = r.totals;
-    const tl = [["subtotal", "小計"], ["discount", "値引き"], ["tax", "消費税"], ["total", "合計"], ["pointsEarned", "付いたポイント"], ["pointsUsed", "使ったポイント"], ["pointsBalance", "ポイント残高"]].filter(([k]) => t[k] !== null);
-    if (tl.length || t.taxDetails.length || t.payment) {
-      L.push("", "【合計】");
-      for (const [k, label] of tl) L.push(label + ": " + (k.startsWith("points") ? t[k] + " pt" : money(t[k], r.currency)));
-      for (const d of t.taxDetails) L.push("消費税 " + d.rate + ": " + (d.amount !== null ? money(d.amount, r.currency) : "") + (d.base !== null ? "（対象 " + money(d.base, r.currency) + "）" : ""));
-      if (t.payment) L.push("支払い: " + t.payment);
-    }
-    if (r.ingredients.length) L.push("", "【原材料】", r.ingredients.map(ingredientLine).join("、"));
-    if (r.additives.length) L.push("", "【添加物】", r.additives.map(ingredientLine).join("、"));
-    if (r.allergens.length) L.push("", "【アレルゲン】", r.allergens.join("、"));
-    if (r.nutrition.length) { L.push("", "【栄養成分】"); for (const n of r.nutrition) L.push(n.name + ": " + n.amount); }
-    if (r.fields.length) {
-      L.push("", "【そのほか】");
-      for (const f of r.fields) {
-        const fv = fieldView(f);
-        if (fv.mode === "points") { L.push(f.label + ":"); for (const p of fv.parts) L.push("  ・" + p); }
-        else L.push(f.label + ": " + (fv.mode === "tags" ? fv.parts.join("、") : f.value));
+      sec(r.kind === "menu" ? "料理" : "品", r.items.length);
+      // 分類が 2 つ以上あるときは、分類ごとに見出しを付ける（🧩 表と同じ分け方）
+      const cats = [...new Set(r.items.map((it) => it.category))];
+      const byCat = cats.length > 1;
+      for (const c of byCat ? cats : [null]) {
+        if (byCat) L.push("＜" + (c || "分類なし") + "＞");
+        for (const it of r.items.filter((x) => !byCat || x.category === c)) {
+          L.push("・" + it.name + (it.qty !== null && it.qty !== 1 ? " ×" + it.qty : "") + (it.price !== null ? "　" + money(it.price, r.currency) : "") + (it.taxRate ? "（" + it.taxRate + "）" : ""));
+          if (it.note) for (const n of it.note.split("\n")) if (n.trim()) L.push("　　" + n.trim());
+        }
       }
     }
-    if (rec.memo) L.push("", "【メモ】", rec.memo);
-    if (r.text) L.push("", "【全文】", r.text);
+    const t = r.totals;
+    const tl = [["subtotal", "小計"], ["discount", "値引き"], ["tax", "消費税"], ["total", "合計"], ["paid", "預かり"], ["change", "おつり"], ["pointsEarned", "付いたポイント"], ["pointsUsed", "使ったポイント"], ["pointsBalance", "ポイント残高"]].filter(([k]) => t[k] !== null);
+    if (tl.length || t.taxDetails.length || t.payment) {
+      sec("合計");
+      for (const [k, label] of tl) L.push(label + ": " + (k.startsWith("points") ? t[k].toLocaleString("ja-JP") + " pt" : money(t[k], r.currency)));
+      for (const d of t.taxDetails) L.push("消費税 " + d.rate + ": " + (d.amount !== null ? money(d.amount, r.currency) : "") + (d.base !== null ? "（対象 " + money(d.base, r.currency) + "）" : ""));
+      if (t.payment) L.push("支払い: " + t.payment);
+      const chk = checkSum(r);
+      if (chk && !chk.ok) L.push("※ 品の金額の合計（" + money(chk.sum, r.currency) + "）が小計・合計と " + money(Math.abs(chk.diff), r.currency) + " ずれています");
+    }
+    // 原材料・添加物は 1 つ 1 行（「、」で続く長い 1 行にしない）。番号は桁をそろえる
+    const numbered = (list) => { const w = String(list.length).length; list.forEach((i, k) => L.push(String(k + 1).padStart(w, " ") + ". " + ingredientLine(i))); };
+    if (r.ingredients.length) { sec("原材料", r.ingredients.length); numbered(r.ingredients); }
+    if (r.additives.length) { sec("添加物", r.additives.length); numbered(r.additives); }
+    if (r.allergens.length) { sec("アレルゲン"); L.push(r.allergens.join("、")); }
+    if (r.nutrition.length) { sec("栄養成分"); for (const n of r.nutrition) L.push("・" + n.name + ": " + n.amount); }
+    if (r.fields.length) {
+      sec("そのほか");
+      for (const f of r.fields) {
+        const fv = fieldView(f);
+        const joined = fv.parts.join("、");
+        if (fv.mode === "short" || (fv.mode === "tags" && joined.length <= 40)) L.push(f.label + ": " + (fv.mode === "tags" ? joined : f.value));
+        else if (fv.mode === "text") { L.push(f.label + ":"); for (const line of f.value.split("\n")) L.push(line.trim() ? "  " + line.trim() : ""); }
+        else { L.push(f.label + ":"); for (const part of fv.parts) L.push("  ・" + part); }
+      }
+    }
+    if (r.warnings.length) { sec("AI が自信のない所"); for (const w of r.warnings) L.push("・" + w); }
+    if (rec.memo) { sec("メモ"); L.push(rec.memo); }
+    if (r.text) { sec("全文"); L.push(r.text); }
     return L.join("\n") + "\n";
   }
   /** 書き出すファイルの名前（使えない文字を _ に）。 */
