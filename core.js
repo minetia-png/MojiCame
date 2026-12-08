@@ -7,7 +7,7 @@
   "use strict";
 
   // アプリのバージョン。sw.js の VERSION と同じ文字にする（テストで確かめる）。中身を変えたら両方を上げる。
-  const APP_VERSION = "crypto_lab_mojicame-v7";
+  const APP_VERSION = "crypto_lab_mojicame-v8";
   function parseSwVersion(text) {
     const m = /const VERSION = "([^"]+)"/.exec(String(text || ""));
     return m ? m[1] : null;
@@ -417,8 +417,27 @@
     }
     if (r.warnings.length) { sec("AI が自信のない所"); for (const w of r.warnings) L.push("・" + w); }
     if (rec.memo) { sec("メモ"); L.push(rec.memo); }
+    // 読み取りの情報（JSON の書き出しには前からある readAt・model・photos。テキスト・📋 写す にも出す。#124）
+    const meta = recordMeta(rec);
+    if (meta.length) { sec("読み取りの情報"); for (const [label, v] of meta) L.push(label + ": " + v); }
     if (r.text) { sec("全文"); L.push(r.text); }
     return L.join("\n") + "\n";
+  }
+  /** 記録の読み取りの情報（写真の中身でなく、いつ・どのモデルで・何枚を・何を頼んで読んだか）。無いものは出さない（#124）。 */
+  function recordMeta(rec) {
+    rec = rec || {};
+    const out = [];
+    if (typeof rec.at === "number" && rec.at > 0) {
+      const d = new Date(rec.at);
+      out.push(["読み取った日時", localDate(rec.at) + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0")]);
+    }
+    if (rec.model) out.push(["モデル", String(rec.model)]);
+    const n = (rec.photoIds || []).length;
+    if (n) out.push(["写真", n + " 枚"]);
+    if (rec.kind && KIND_IDS.includes(rec.kind)) out.push(["選んだ種類", findKind(rec.kind)[1]]);
+    const wish = String(rec.wish || "").replace(/\s+/g, " ").trim();
+    if (wish) out.push(["とくにほしい情報", wish]);
+    return out;
   }
   /** 書き出すファイルの名前（使えない文字を _ に）。 */
   function fileName(base, ext) { return (String(base || "").replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 40) || "mojicame") + "." + ext; }
@@ -449,7 +468,7 @@
     KINDS, kindLabel, kindIcon, SYSTEM, readContent, amount, normResult, parseReply, itemsSum, checkSum, money,
     splitTop, normIngredient, normIngredients, ingredientLine, fieldView,
     recordTitle, recordDate, localDate, sortRecords, recordText, searchRecords,
-    toJson, toCsv, toText, csvCell, fileName, esc, PRICES, costOf, usd, newId
+    toJson, toCsv, toText, recordMeta, csvCell, fileName, esc, PRICES, costOf, usd, newId
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.CL_MOJI = api;
