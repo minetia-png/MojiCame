@@ -415,7 +415,7 @@
   $("copyText").addEventListener("click", async () => {
     const rec = openRec();
     if (!rec) return;
-    try { await navigator.clipboard.writeText(C.toText(rec)); $("detailMsg").textContent = "📋 写しました（ほかの app に貼れます）"; }
+    try { await navigator.clipboard.writeText(C.toText(rec)); $("detailMsg").textContent = "📋 コピーしました（ほかの app に貼れます）"; }
     catch (e) { $("detailMsg").textContent = "写せませんでした（このブラウザでは使えません）。「テキスト」で書き出してください"; }
   });
   $("redo").addEventListener("click", async () => {
@@ -573,7 +573,7 @@
     b.type = "button";
     b.id = "updateBar";
     b.className = "updateBar";
-    b.textContent = "🆕 新しい版があります。押すと更新します";
+    b.textContent = "🆕 新しいバージョンがあります。押すと更新します";
     b.addEventListener("click", () => location.reload());
     document.body.appendChild(b);
   }
