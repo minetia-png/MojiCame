@@ -66,8 +66,10 @@
   let settings = { apiKey: "", model: C.DEFAULT_MODEL };
   let spend = { usd: 0, calls: 0 };
   let records = [];
-  let staged = [];         // よみとるの写真（まだ記録にしていない）: { id, blob, url }
+  let staged = [];         // よみとるの写真（まだ記録にしていない）: { id, blob, url, src }（src は動画から取り出したとき "video"。#181）
   let busy = false;
+  let vidJob = null;       // 動画からページを取り出している間: { stop }（#181）
+  let vidSens = "normal";
   const ui = { tab: "read", kind: "auto", q: "", sort: "new", filter: "all", open: null, mode: "struct" };
 
   // ---- 写真 ----
@@ -137,11 +139,11 @@
     return rep.text;
   }
   /** 写真（blob の並び）を読み取って、そろえた結果を返す。 */
-  async function readPhotos(blobs, kind, wish) {
+  async function readPhotos(blobs, kind, wish, part) {
     if (!settings.apiKey) throw new Error("🔑 先に ⚙️ 設定で API キーを入れてください");
     const images = [];
     for (const b of blobs) images.push({ media: "image/jpeg", data: await blobToBase64(await resize(b, C.IMAGE_SIDE, 0.85)) });
-    const text = await callAi({ system: C.SYSTEM, maxTokens: C.MAX_TOKENS, messages: [{ role: "user", content: C.readContent(images, kind, wish) }] });
+    const text = await callAi({ system: C.SYSTEM, maxTokens: C.MAX_TOKENS, messages: [{ role: "user", content: C.readContent(images, kind, wish, part) }] });
     return C.parseReply(text);
   }
 
@@ -166,12 +168,21 @@
   const kindChips = () => C.KINDS.map((k) => [k[0], k[2] + " " + k[1]]);
   function renderRead() {
     $("kindChips").innerHTML = chipsHtml(kindChips(), ui.kind, "data-kind");
-    $("tray").innerHTML = staged.map((s, i) => '<div class="trayItem"><img src="' + s.url + '" alt="写真 ' + (i + 1) + '"><button type="button" class="small trayDel" data-unstage="' + esc(s.id) + '" aria-label="この写真を外す">✕</button></div>').join("") ||
-      '<div class="trayEmpty">🧾 🍽️ 🪧 🧪<br>レシート・メニュー・看板・成分表示などを撮るか、読み込んでください</div>';
-    $("trayNote").textContent = staged.length ? staged.length + " / " + C.MAX_IMAGES + " 枚。長いレシートやメニューは、分けて撮ると 1 つにまとめて読み取ります" : "";
-    $("readBtn").disabled = !staged.length || busy;
+    $("tray").innerHTML = staged.map((s, i) => '<div class="trayItem"><img src="' + s.url + '" alt="写真 ' + (i + 1) + '"><span class="trayNo">' + (i + 1) + '</span><button type="button" class="small trayDel" data-unstage="' + esc(s.id) + '" aria-label="この写真を外す">✕</button></div>').join("") ||
+      '<div class="trayEmpty">🧾 🍽️ 🪧 🧪 📖<br>レシート・メニュー・看板・成分表示などを撮るか、読み込んでください。本・書類は 🎥 動画でめくりながら撮れます</div>';
+    const rounds = Math.ceil(staged.length / C.MAX_IMAGES);
+    // 4 枚まで: 1 つにまとめて読み取る。4 枚を超えたら 4 枚ずつに分けて、1 回ごとに 1 つの記録にする（#181）
+    $("trayNote").textContent = !staged.length ? ""
+      : rounds <= 1 ? staged.length + " 枚（" + C.MAX_IMAGES + " 枚まで 1 つにまとめて読み取ります）。長いレシートやメニューは、分けて撮ると 1 つにまとめて読み取ります"
+      : staged.length + " / " + C.MAX_STAGE + " 枚。" + C.MAX_IMAGES + " 枚ずつ " + rounds + " 回に分けて読み取り、1 回ごとに 1 つの記録にします。同じページ・要らないページは ✕ で外すと、そのぶん AI の使用量が減ります";
+    $("readBtn").textContent = rounds > 1 ? "🔎 読み取る（" + rounds + " 回）" : "🔎 読み取る";
+    $("readBtn").disabled = !staged.length || busy || !!vidJob;
+    for (const id of ["vidCamBtn", "vidFileBtn"]) $(id).disabled = busy || !!vidJob || staged.length >= C.MAX_STAGE;
+    if (!$("vidSens").options.length) $("vidSens").innerHTML = C.VIDEO_SENS.map((s) => '<option value="' + s[0] + '">' + esc(s[1]) + "</option>").join("");
+    $("vidSens").value = vidSens;
     $("keyHint").hidden = !!settings.apiKey;
   }
+  $("vidSens").addEventListener("change", () => { vidSens = $("vidSens").value; });
   $("kindChips").addEventListener("click", (e) => {
     const b = e.target.closest("[data-kind]");
     if (!b) return;
@@ -198,8 +209,8 @@
       const files = [...$(id).files];
       $(id).value = "";
       $("readErr").textContent = "";
-      const room = C.MAX_IMAGES - staged.length;
-      if (files.length > room) $("readErr").textContent = "写真は 1 回に " + C.MAX_IMAGES + " 枚までです（多い分は入れませんでした）";
+      const room = C.MAX_STAGE - staged.length;
+      if (files.length > room) $("readErr").textContent = "写真は " + C.MAX_STAGE + " 枚までです（多い分は入れませんでした）";
       for (const f of files.slice(0, Math.max(0, room))) {
         try {
           // 置いておく写真は長い辺 2400px（拡大して見るため）。送るときに 1568px に縮める
@@ -213,37 +224,147 @@
     });
   }
 
+  // ---- 動画からページを取り出す（#181。見比べ方は core.js の createPageFinder）----
+  // 動画はこの端末の中で読むだけで、AI にも保存にも回さない。選んだこまだけを写真（長い辺 2400px の JPEG）にして皿に置く。
+  $("vidCamBtn").addEventListener("click", () => $("vidCamInput").click());
+  $("vidFileBtn").addEventListener("click", () => $("vidFileInput").click());
+  $("vidStop").addEventListener("click", () => { if (vidJob) { vidJob.stop = true; $("vidMsg").textContent = "⏹ 止めています…（ここまでに見つけたページを置きます）"; } });
+  for (const id of ["vidCamInput", "vidFileInput"]) {
+    $(id).addEventListener("change", async () => {
+      const f = $(id).files[0];
+      $(id).value = "";
+      if (!f || vidJob || busy) return;
+      $("readErr").textContent = "";
+      try { await takeVideo(f); }
+      catch (e) { $("readErr").textContent = "動画から取り出せませんでした: " + ((e && e.message) || e); }
+    });
+  }
+  function seekTo(v, t) {
+    return new Promise((resolve) => {
+      let to = 0;
+      const done = () => { v.removeEventListener("seeked", done); clearTimeout(to); resolve(); };
+      to = setTimeout(done, 4000);   // 返事が来ないこまは、今映っているこまで続ける
+      v.addEventListener("seeked", done);
+      v.currentTime = t;
+    });
+  }
+  async function takeVideo(file) {
+    const job = { stop: false };
+    vidJob = job;
+    $("vidBox").hidden = false;
+    $("vidMsg").textContent = "🎥 動画を開いています…";
+    renderRead();
+    const url = URL.createObjectURL(file);
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.setAttribute("playsinline", "");
+    v.preload = "auto";
+    try {
+      await new Promise((resolve, reject) => {
+        const to = setTimeout(() => reject(new Error("動画の返事がありません")), 20000);
+        v.onloadeddata = () => { clearTimeout(to); resolve(); };
+        v.onerror = () => { clearTimeout(to); reject(new Error("この動画は、このブラウザでは読めません（形式が違うかもしれません）")); };
+        v.src = url;
+      });
+      // iPhone の Safari は、一度再生しないとこまを描かないことがある。音なしで再生してすぐ止める
+      try { await v.play(); v.pause(); } catch (e) { /* 再生できなくても、こまの移動で読めることが多い */ }
+      const vw = v.videoWidth, vh = v.videoHeight;
+      if (!vw || !vh) throw new Error("動画の大きさが分かりませんでした");
+      const times = C.videoTimes(v.duration);
+      if (!times.length) throw new Error("動画の長さが分かりませんでした");
+      const sw = C.SCAN_W, sh = Math.max(2, Math.round(sw * vh / vw));
+      const small = document.createElement("canvas");
+      small.width = sw; small.height = sh;
+      const sg = small.getContext("2d", { willReadFrequently: true });
+      const finder = C.createPageFinder(vidSens);
+      for (let i = 0; i < times.length && !job.stop; i++) {
+        await seekTo(v, times[i]);
+        sg.drawImage(v, 0, 0, sw, sh);
+        finder.push(times[i], C.toGray(sg.getImageData(0, 0, sw, sh).data, sw, sh), sw, sh);
+        if (!job.stop) $("vidMsg").textContent = "🎥 ページを探しています… " + Math.round((i + 1) * 100 / times.length) + "%（見つけたページ " + finder.count() + "）";
+      }
+      const pages = finder.done();
+      const room = C.MAX_STAGE - staged.length;
+      const take = pages.slice(0, Math.max(0, room));
+      // 選んだこまだけを、元の大きさから写真にする（長い辺 2400px。ふつうの写真と同じ）
+      const k = Math.min(1, 2400 / Math.max(vw, vh));
+      const big = document.createElement("canvas");
+      big.width = Math.max(1, Math.round(vw * k)); big.height = Math.max(1, Math.round(vh * k));
+      const bg = big.getContext("2d");
+      for (let i = 0; i < take.length; i++) {
+        $("vidMsg").textContent = "📸 ページを写真にしています… " + (i + 1) + " / " + take.length;
+        await seekTo(v, take[i].t);
+        bg.fillStyle = "#fff";
+        bg.fillRect(0, 0, big.width, big.height);
+        bg.drawImage(v, 0, 0, big.width, big.height);
+        const b = await new Promise((resolve, reject) => big.toBlob((x) => (x ? resolve(x) : reject(new Error("こまを写真にできませんでした"))), "image/jpeg", 0.88));
+        staged.push({ id: C.newId(), blob: b, url: URL.createObjectURL(b), src: "video" });
+      }
+      if (take.length && ui.kind === "auto") ui.kind = "doc";   // 動画で撮るのは本・書類と見て、種類を「書類・本」にする（選び直せる）
+      const cutLen = +v.duration > C.VIDEO_MAX_SEC ? "動画は頭の " + Math.round(C.VIDEO_MAX_SEC / 60) + " 分だけを見ました。" : "";
+      $("readErr").textContent = !pages.length ? "動画の中に、止まって映っているページが見つかりませんでした。1 ページずつ 1 秒ほど止めて撮るか、「見分け方」を「あらく」にしてください"
+        : pages.length > take.length ? "写真は " + C.MAX_STAGE + " 枚までなので、見つけた " + pages.length + " ページのうち " + take.length + " ページだけを置きました" : "";
+      $("readMsg").textContent = take.length ? "🎥 動画から " + take.length + " ページを取り出しました。" + cutLen + "同じページ・要らないページは ✕ で外してから「読み取る」を押してください（動画は送りません）" : cutLen;
+    } finally {
+      v.removeAttribute("src");
+      try { v.load(); } catch (e) { /* 捨てるだけ */ }
+      URL.revokeObjectURL(url);
+      vidJob = null;
+      $("vidBox").hidden = true;
+      if (ui.tab === "read") renderRead();
+    }
+  }
+
   $("readBtn").addEventListener("click", async () => {
-    if (busy || !staged.length) return;
+    if (busy || vidJob || !staged.length) return;
     $("readErr").textContent = "";
     if (!settings.apiKey) { $("readErr").textContent = "🔑 先に ⚙️ 設定で API キーを入れてください"; return; }
     busy = true;
     $("readBtn").disabled = true;
     const t0 = Date.now();
-    const tick = setInterval(() => { $("readMsg").textContent = "🤖 読み取っています… " + Math.round((Date.now() - t0) / 1000) + " 秒"; }, 500);
+    let step = "";
+    const tick = setInterval(() => { $("readMsg").textContent = "🤖 読み取っています… " + step + Math.round((Date.now() - t0) / 1000) + " 秒"; }, 500);
+    const made = [];
+    let total = 0;
     try {
       const wish = $("wish").value;
       // 送る写真と種類は、押したときのものを覚える（読み取りを待つ間に足した写真・変えた種類が、読んでいないのにこの記録へ入らないように。#82）
-      const batch = staged.slice(), kind = ui.kind;
-      const result = await readPhotos(batch.map((s) => s.blob), kind, wish);
-      const photoIds = [];
-      for (const s of batch) {
-        const ph = { id: C.newId(), blob: s.blob, at: Date.now() };
-        await put("photos", ph);
-        urlCache.set(ph.id, s.url);
-        photoIds.push(ph.id);
+      const queue = staged.slice(), kind = ui.kind;
+      total = queue.length;
+      // 4 枚を超えたら 4 枚ずつ送り、1 回ごとに 1 つの記録にする（#181）。途中で失敗したら、読めた分は記録に残し、残りは皿に残す
+      const groups = C.chunks(queue, C.MAX_IMAGES);
+      let from = 1;
+      for (let gi = 0; gi < groups.length; gi++) {
+        const batch = groups[gi];
+        const part = groups.length > 1 ? { from, to: from + batch.length - 1, total } : null;
+        step = groups.length > 1 ? (gi + 1) + " / " + groups.length + " 回目　" : "";
+        const result = await readPhotos(batch.map((s) => s.blob), kind, wish, part);
+        const photoIds = [];
+        for (const s of batch) {
+          const ph = { id: C.newId(), blob: s.blob, at: Date.now() };
+          await put("photos", ph);
+          urlCache.set(ph.id, s.url);
+          photoIds.push(ph.id);
+        }
+        const rec = { id: C.newId(), at: Date.now(), kind, wish: wish.trim(), model: settings.model, photoIds, result, memo: "" };
+        if (batch.some((s) => s.src === "video")) rec.src = "video";
+        if (part) rec.part = part;
+        records.push(rec);
+        await put("records", rec);
+        made.push(rec);
+        staged = staged.filter((s) => !batch.includes(s));   // 待つ間に足した写真は、次に読み取る分として残す
+        from += batch.length;
       }
-      const rec = { id: C.newId(), at: Date.now(), kind, wish: wish.trim(), model: settings.model, photoIds, result, memo: "" };
-      records.push(rec);
-      await put("records", rec);
-      staged = staged.filter((s) => !batch.includes(s));   // 待つ間に足した写真は、次に読み取る分として残す
       $("wish").value = "";
       $("readMsg").textContent = "";
-      ui.open = rec.id;
+      // 1 つなら、その記録を開く。分けて読んだときは一覧へ（新しい順の頭に並ぶ）
+      ui.open = made.length === 1 ? made[0].id : null;
       ui.mode = "struct";
       show("list");
+      if (made.length > 1) $("listMsg").textContent = "✅ " + total + " 枚を " + made.length + " つの記録に読み取りました";
     } catch (e) {
-      $("readMsg").textContent = "";
+      $("readMsg").textContent = made.length ? "✅ " + made.length + " 回ぶんは記録に残しました（🗂️ きろく）。皿に残った写真は、もう一度「読み取る」で続きから読めます" : "";
       $("readErr").textContent = "読み取れませんでした: " + ((e && e.message) || e);
     } finally {
       clearInterval(tick);
@@ -429,7 +550,7 @@
       const blobs = [];
       for (const id of rec.photoIds || []) { const p = await get("photos", id); if (p && p.blob) blobs.push(p.blob); }
       const kind = $("redoKind").value;
-      const result = await readPhotos(blobs, kind, rec.wish);
+      const result = await readPhotos(blobs, kind, rec.wish, rec.part);
       if (!records.includes(rec)) return;   // 待つ間に消した記録は、書き戻さない（写真の無い記録が読み直しで戻ってくるため。#82）
       rec.result = result;
       rec.kind = kind;

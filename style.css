@@ -41,6 +41,11 @@ main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 .trayItem img { height: 124px; border-radius: 8px; display: block; cursor: zoom-in; }
 .trayDel { position: absolute; top: 4px; right: 4px; background: rgba(255,255,255,.9); }
 .pickRow { margin-top: 10px; }
+/* 動画（#181）: 皿の写真の番号・ページを探している間の欄 */
+.trayNo { position: absolute; left: 4px; bottom: 4px; min-width: 22px; padding: 1px 6px; border-radius: 10px; background: rgba(20,28,70,.75); color: #fff; font-size: 12px; text-align: center; }
+.vidOpts select { width: 100%; }
+.vidBox { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+.vidBox p { flex: 1; margin: 0; }
 .wishBox { margin-top: 12px; }
 .wishBox summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: #2f44b0; }
 

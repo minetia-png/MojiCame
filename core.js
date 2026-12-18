@@ -7,7 +7,7 @@
   "use strict";
 
   // アプリのバージョン。sw.js の VERSION と同じ文字にする（テストで確かめる）。中身を変えたら両方を上げる。
-  const APP_VERSION = "crypto_lab_mojicame-v8";
+  const APP_VERSION = "crypto_lab_mojicame-v9";
   function parseSwVersion(text) {
     const m = /const VERSION = "([^"]+)"/.exec(String(text || ""));
     return m ? m[1] : null;
@@ -17,6 +17,7 @@
   const ENDPOINT = "https://api.anthropic.com/v1/messages";
   const MAX_TOKENS = 12000;
   const MAX_IMAGES = 4;          // 1 回に送る写真（長いレシートを分けて撮る・メニューの複数ページ）
+  const MAX_STAGE = 40;          // よみとるの皿に置ける写真（動画から取り出したページを含む）。4 枚を超えたら 4 枚ずつに分けて読み取る（#181）
   const IMAGE_SIDE = 1568;       // 送る写真の長い辺（px）。これより大きいと API の側で縮められる
   const MAX_WISH = 1000;
   const DEFAULT_MODEL = "claude-sonnet-5-5";
@@ -73,10 +74,12 @@
     ["menu", "メニュー", "🍽️"],
     ["sign", "看板・掲示", "🪧"],
     ["label", "成分表示", "🧪"],
+    ["doc", "書類・本", "📖"],      // #181。動画から取り出したページを読むときの既定
     ["other", "そのほか", "📄"]
   ];
   const KIND_IDS = KINDS.map((k) => k[0]);
-  function findKind(id) { return KINDS.find((k) => k[0] === id) || KINDS[5]; }
+  const OTHER_KIND = KINDS.find((k) => k[0] === "other");
+  function findKind(id) { return KINDS.find((k) => k[0] === id) || OTHER_KIND; }
   function kindLabel(id) { const k = findKind(id); return k[2] + " " + k[1]; }
   function kindIcon(id) { return findKind(id)[2]; }
 
@@ -84,7 +87,7 @@
     "あなたは、写真に写った文字（レシート・領収書・メニュー・看板・掲示・商品の成分表示・説明書など）を読み取り、決まった形の JSON に整える係です。",
     "返事は 1 つの ```json の囲みだけにしてください。前後に文を書かないでください。",
     "JSON の形（分からない所・写っていない所は、空の文字・null・空の配列にする）:",
-    '{"kind":"receipt|menu|sign|label|other","title":"店名・商品名・看板の題など","summary":"何の写真かを 1 文で",',
+    '{"kind":"receipt|menu|sign|label|doc|other","title":"店名・商品名・看板の題など","summary":"何の写真かを 1 文で",',
     '"place":{"name":"店・施設の名前","address":"住所","phone":"電話","url":"URL","hours":"営業時間"},',
     '"date":"YYYY-MM-DD か空","time":"HH:MM か空","currency":"JPY など",',
     '"items":[{"name":"商品名・料理名","qty":1,"unitPrice":100,"price":100,"taxRate":"8% か 10% か空","category":"分類（飲み物・前菜など）","note":"説明・割引・軽減税率の印など"}],',
@@ -104,6 +107,7 @@
     "- 説明文・注意書き・使い方・特長などの長い文は、見出しごとに fields の 1 つにし、value に元の文、list に短く分けた要点（1 つに 1 つの事柄）を順に入れる。",
     "- 「、」「，」「,」や「・」で項目が並んでいるだけの値（対応機種・色・付属品・材質など）も、list に 1 つずつ分ける。短い 1 つの値なら list は空にする。",
     "- 看板・掲示は、題を title、説明文や注意書きを fields に入れる。",
+    "- 書類・本のページ（kind は doc）は、本文を text に写真の順に書き起こし、写真が変わる所に空行と「―― 写真 N ――」の行を入れる。書類・本の名前・章の題を title に、ページ番号・見出しの並びは fields に入れる（本文を fields に重ねて書かない）。items は空にする。同じページが 2 枚あれば 1 回だけ書く。",
     "- レシートの軽減税率の印（※・★ など）は、その商品の taxRate を 8% にする。インボイスの登録番号（T と 13 桁）は fields に入れる。",
     "- クレジットカードの番号・会員番号・電話番号のうち人のものは、下 4 桁だけを残し、ほかを * にする。店の電話・住所はそのまま。",
     "- text は写っている文字をできるだけそのまま書き起こす。",
@@ -111,8 +115,9 @@
     "- 画面の文は写っている言葉のまま。summary と warnings は日本語。"
   ].join("\n");
 
-  /** 送る中身。images は { media: "image/jpeg", data: base64 } の並び。kind は選んだ種類、wish は利用者が書いた「ほしい情報」。 */
-  function readContent(images, kind, wish) {
+  /** 送る中身。images は { media: "image/jpeg", data: base64 } の並び。kind は選んだ種類、wish は利用者が書いた「ほしい情報」。
+   *  part は 4 枚を超える写真を分けて読むときの { from, to, total }（何枚目から何枚目か。#181）。 */
+  function readContent(images, kind, wish, part) {
     if (!Array.isArray(images) || !images.length) throw new Error("写真がありません（📷 で撮るか、🖼️ で読み込んでください）");
     if (images.length > MAX_IMAGES) throw new Error("写真は 1 回に " + MAX_IMAGES + " 枚までです");
     const content = images.map((im, i) => [
@@ -123,6 +128,8 @@
     lines.push(kind && kind !== "auto" && KIND_IDS.includes(kind) ? "写真の種類: " + findKind(kind)[1] + "（kind は " + kind + "）" : "写真の種類: おまかせ（見て kind を決めてください）");
     const w = String(wish || "").trim().slice(0, MAX_WISH);
     if (w) lines.push("利用者がとくにほしい情報（形はそのままで、この情報を漏らさず入れる）: " + w);
+    const p = normPart(part);
+    if (p) lines.push("これは続けて撮った写真 全 " + p.total + " 枚のうち " + p.from + "〜" + p.to + " 枚目です。この写真に写っている分だけを読み取ってください（前後の写真の中身を作らない）。");
     lines.push("決まった形の JSON で返してください。");
     content.push({ type: "text", text: lines.join("\n") });
     return content;
@@ -433,7 +440,9 @@
     }
     if (rec.model) out.push(["モデル", String(rec.model)]);
     const n = (rec.photoIds || []).length;
-    if (n) out.push(["写真", n + " 枚"]);
+    if (n) out.push(["写真", n + " 枚" + (rec.src === "video" ? "（動画から取り出した）" : "")]);
+    const p = normPart(rec.part);
+    if (p) out.push(["分けた読み取り", "全 " + p.total + " 枚のうち " + p.from + "〜" + p.to + " 枚目"]);
     if (rec.kind && KIND_IDS.includes(rec.kind)) out.push(["選んだ種類", findKind(rec.kind)[1]]);
     const wish = String(rec.wish || "").replace(/\s+/g, " ").trim();
     if (wish) out.push(["とくにほしい情報", wish]);
@@ -459,6 +468,118 @@
   }
   function usd(x) { x = isFinite(x) && x > 0 ? x : 0; return "$" + (x < 1 ? x.toFixed(4) : x.toFixed(2)); }
 
+  // ---- 動画からページを取り出す（#181）----
+  // 動画そのものは AI に送らない。この端末で動画を 1/3 秒ごとに小さな白黒の絵（幅 160px）にして見比べ、
+  // 「しばらく止まっていた所」（ページを開いて構えている間）ごとに、いちばんくっきりした 1 こまだけを選ぶ。
+  // めくっている間（大きく動く所）・暗い所や手で隠れて何も無い所は捨て、続けて同じページが選ばれたら 1 つにまとめる。
+  // 選んだこまだけを写真にして皿に置き、ふつうの写真と同じく 4 枚ずつ送る（送る枚数がページの数になる）。
+  // しきい値は、白黒 0〜255 の明るさの差の平均（明るさの平均をそろえてから比べる）。本物の動画で合わせてはいない。
+  const VIDEO_STEP = 1 / 3;      // 秒。見比べる間隔
+  const VIDEO_MAX_SEC = 600;     // 長い動画は頭の 10 分まで
+  const SCAN_W = 160;            // 見比べる絵の幅（px）
+  const VIDEO_SENS = [["normal", "ふつう"], ["fine", "こまかく（似たページが続く本）"], ["rough", "あらく（手ぶれが多い）"]];
+  const SENS = { normal: { still: 6, same: 8 }, fine: { still: 5, same: 4 }, rough: { still: 9, same: 12 } };
+  const MIN_RUN = 2;             // 止まっていたと見る、続けて似ているこまの数（2 こま ≒ 2/3 秒）
+  const MIN_STD = 8;             // 明るさのばらつきがこれより小さいこまは、何も写っていないと見る
+
+  /** RGBA の並び（canvas の getImageData）を白黒（0〜255）にする。 */
+  function toGray(rgba, w, h) {
+    const g = new Uint8Array(w * h);
+    for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (rgba[j] * 77 + rgba[j + 1] * 150 + rgba[j + 2] * 29) >> 8;
+    return g;
+  }
+  /** 縦横を半分に（2×2 の平均）。手ぶれの細かい揺れを見比べに入れにくくする。 */
+  function halfGray(g, w, h) {
+    const W = w >> 1, H = h >> 1, o = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = 2 * y * w + 2 * x;
+      o[y * W + x] = (g[i] + g[i + 1] + g[i + w] + g[i + w + 1]) >> 2;
+    }
+    return { g: o, w: W, h: H };
+  }
+  function meanStd(g) {
+    let s = 0, s2 = 0;
+    for (let i = 0; i < g.length; i++) { s += g[i]; s2 += g[i] * g[i]; }
+    const m = g.length ? s / g.length : 0;
+    return { mean: m, std: g.length ? Math.sqrt(Math.max(0, s2 / g.length - m * m)) : 0 };
+  }
+  /** くっきり具合（となりの画素との差の平均）。ぶれたこまは小さくなる。 */
+  function sharpness(g, w, h) {
+    let s = 0, n = 0;
+    for (let y = 1; y < h; y++) for (let x = 1; x < w; x++) {
+      const i = y * w + x;
+      s += Math.abs(g[i] - g[i - 1]) + Math.abs(g[i] - g[i - w]);
+      n++;
+    }
+    return n ? s / n : 0;
+  }
+  /** 2 つの絵の違い（明るさの平均をそろえた差の平均）。shift 画素までずらした中でいちばん小さい値（少しの手ぶれを違いに数えない）。 */
+  function frameDiff(a, b, w, h, shift) {
+    let s = Math.max(0, shift | 0);
+    if (w <= 2 * s + 1 || h <= 2 * s + 1) s = 0;
+    const ma = meanStd(a).mean, mb = meanStd(b).mean;
+    let best = Infinity;
+    for (let dy = -s; dy <= s; dy++) for (let dx = -s; dx <= s; dx++) {
+      let sum = 0, n = 0;
+      for (let y = s; y < h - s; y++) for (let x = s; x < w - s; x++) {
+        sum += Math.abs((a[y * w + x] - ma) - (b[(y + dy) * w + x + dx] - mb));
+        n++;
+      }
+      if (n && sum / n < best) best = sum / n;
+    }
+    return best === Infinity ? 0 : best;
+  }
+  /** 動画のこまを順に push(t 秒, 白黒の絵, 幅, 高さ) し、done() で選んだページ [{ t, sharp }] を受け取る。sens は VIDEO_SENS の id。 */
+  function createPageFinder(sens) {
+    const k = SENS[sens] || SENS.normal;
+    const pages = [];
+    let prev = null, run = null, last = null;
+    function close() {
+      if (run && run.n >= MIN_RUN && run.best.std >= MIN_STD) {
+        const b = run.best;
+        if (last && frameDiff(last.g, b.g, b.w, b.h, 3) <= k.same) {
+          // 同じページを、めくらずに構え直しただけ。くっきりした方を残す
+          if (b.sharp > pages[pages.length - 1].sharp) { pages[pages.length - 1] = { t: b.t, sharp: b.sharp }; last = b; }
+        } else { pages.push({ t: b.t, sharp: b.sharp }); last = b; }
+      }
+      run = null;
+    }
+    return {
+      push(t, gray, w, h) {
+        const sm = halfGray(gray, w, h);
+        const f = { t, g: sm.g, w: sm.w, h: sm.h, sharp: sharpness(gray, w, h), std: meanStd(sm.g).std };
+        if (prev && run && frameDiff(prev.g, f.g, f.w, f.h, 1) <= k.still) {
+          run.n++;
+          if (f.sharp > run.best.sharp) run.best = f;
+        } else { close(); run = { n: 1, best: f }; }
+        prev = f;
+      },
+      count() { return pages.length + (run && run.n >= MIN_RUN ? 1 : 0); },
+      done() { close(); prev = null; return pages.slice(); }
+    };
+  }
+  /** 見比べる時刻の並び（0 秒から VIDEO_STEP ごと。長さが分からない・0 なら空）。 */
+  function videoTimes(duration) {
+    const d = Math.min(+duration, VIDEO_MAX_SEC);
+    if (!isFinite(d) || d <= 0) return [];
+    const out = [];
+    for (let i = 0; i * VIDEO_STEP < d; i++) out.push(Math.round(i * VIDEO_STEP * 1000) / 1000);
+    return out;
+  }
+  /** 並びを n 個ずつに分ける（4 枚を超える写真を 4 枚ずつ送る。#181）。 */
+  function chunks(list, n) {
+    const out = [];
+    n = Math.max(1, n | 0);
+    for (let i = 0; i < list.length; i += n) out.push(list.slice(i, i + n));
+    return out;
+  }
+  /** 分けた読み取りの { from, to, total }。total が 2 以上で、1 ≤ from ≤ to ≤ total のときだけ。 */
+  function normPart(p) {
+    if (!p || typeof p !== "object") return null;
+    const from = p.from | 0, to = p.to | 0, total = p.total | 0;
+    return total > 1 && from >= 1 && from <= to && to <= total ? { from, to, total } : null;
+  }
+
   /** 短い id（写真・記録）。 */
   function newId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 
@@ -468,7 +589,8 @@
     KINDS, kindLabel, kindIcon, SYSTEM, readContent, amount, normResult, parseReply, itemsSum, checkSum, money,
     splitTop, normIngredient, normIngredients, ingredientLine, fieldView,
     recordTitle, recordDate, localDate, sortRecords, recordText, searchRecords,
-    toJson, toCsv, toText, recordMeta, csvCell, fileName, esc, PRICES, costOf, usd, newId
+    toJson, toCsv, toText, recordMeta, csvCell, fileName, esc, PRICES, costOf, usd, newId,
+    MAX_STAGE, VIDEO_STEP, VIDEO_MAX_SEC, SCAN_W, VIDEO_SENS, toGray, halfGray, sharpness, frameDiff, createPageFinder, videoTimes, chunks, normPart
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.CL_MOJI = api;

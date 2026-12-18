@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <!-- 通信先は Anthropic の API と、このページを配った同じ住所だけ（同じ住所は「最新か確かめる」で自分の sw.js を読むため）。 -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.anthropic.com; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.anthropic.com; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#3b5bdb">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -30,6 +30,20 @@
           <div class="row pickRow">
             <button type="button" id="camBtn" class="big">📷 撮る</button>
             <button type="button" id="fileBtn" class="big">🖼️ 読み込む</button>
+          </div>
+          <!-- 動画（#181）: 本・書類をめくりながら撮ると、この端末でページごとに 1 枚を選んで皿に置く。動画は AI に送らない -->
+          <div class="row pickRow">
+            <button type="button" id="vidCamBtn" class="big">🎥 動画で撮る</button>
+            <button type="button" id="vidFileBtn" class="big">🎞️ 動画を選ぶ</button>
+          </div>
+          <details class="wishBox vidOpts">
+            <summary>🎥 動画のページの見分け方</summary>
+            <select id="vidSens" aria-label="動画のページの見分け方"></select>
+            <p class="note">本や書類を 1 ページずつ 1 秒ほど止めて映し、めくって次へ。止まっていた所ごとに、いちばんくっきりした 1 こまを写真にします。動画そのものは AI に送りません（送るのは選んだページの写真だけ）。</p>
+          </details>
+          <div id="vidBox" class="vidBox" hidden>
+            <p id="vidMsg" class="note" role="status"></p>
+            <button type="button" id="vidStop">⏹ ここまでにする</button>
           </div>
           <p class="note" id="trayNote"></p>
         </div>
@@ -118,7 +132,7 @@
         <button type="button" id="checkVer">🔄 最新か確かめる</button>
       </div>
       <p id="verMsg" class="note"></p>
-      <p class="note">AI に送るのは、「🔎 読み取る」を押したときの写真（長い辺 1568px に小さくしたもの）と、選んだ種類・「とくにほしい情報」だけです。写真・読み取った中身・メモは、この端末の中にだけ置きます。レシートにはカードの番号などが写ることがあります。送る前に写真を確かめてください。</p>
+      <p class="note">AI に送るのは、「🔎 読み取る」を押したときの写真（長い辺 1568px に小さくしたもの）と、選んだ種類・「とくにほしい情報」だけです。動画は送らず、この端末で選んだページの写真だけを送ります。写真・読み取った中身・メモは、この端末の中にだけ置きます。レシートにはカードの番号などが写ることがあります。送る前に写真を確かめてください。</p>
       <button type="button" id="resetAll" class="danger resetRow">全部消して初期化する</button>
     </section>
   </main>
@@ -131,6 +145,8 @@
 
   <input type="file" id="camInput" accept="image/*" capture="environment" hidden>
   <input type="file" id="fileInput" accept="image/*" multiple hidden>
+  <input type="file" id="vidCamInput" accept="video/*" capture="environment" hidden>
+  <input type="file" id="vidFileInput" accept="video/*" hidden>
 
   <!-- 写真を大きく見る（指で広げて読める） -->
   <div id="viewer" class="viewer" hidden>
