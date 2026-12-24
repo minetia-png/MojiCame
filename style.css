@@ -46,6 +46,7 @@ main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 .vidOpts select { width: 100%; }
 .vidBox { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
 .vidBox p { flex: 1; margin: 0; }
+.vidView video { display: block; width: 72px; max-height: 96px; border-radius: 6px; background: #000; }   /* 読んでいる動画（#194） */
 .wishBox { margin-top: 12px; }
 .wishBox summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: #2f44b0; }
 

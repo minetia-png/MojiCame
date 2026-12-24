@@ -42,7 +42,10 @@
             <p class="note">本や書類を 1 ページずつ 1 秒ほど止めて映し、めくって次へ。止まっていた所ごとに、いちばんくっきりした 1 こまを写真にします。動画そのものは AI に送りません（送るのは選んだページの写真だけ）。</p>
           </details>
           <div id="vidBox" class="vidBox" hidden>
+            <!-- 読んでいる動画の小さな絵（#194。app.js が <video> を入れる） -->
+            <div id="vidView" class="vidView"></div>
             <p id="vidMsg" class="note" role="status"></p>
+            <button type="button" id="vidPlay" hidden>▶️ 押して動画を開く</button>
             <button type="button" id="vidStop">⏹ ここまでにする</button>
           </div>
           <p class="note" id="trayNote"></p>

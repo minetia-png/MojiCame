@@ -248,6 +248,38 @@
       v.currentTime = t;
     });
   }
+  /**
+   * 動画を開き、こまを描ける（readyState が 2 以上）まで待つ（#194）。
+   * iPhone の Safari は再生を始めるまでこまを読まず、loadeddata が来ない（preload="auto" も効かない）。
+   * なので、待つ前に音なしで再生を始める。再生を断られたとき（省電力など）のために、5 秒たったら押して再生するボタンを出す。
+   * 知らせ（イベント）は来ないことがあるので、状態を見に行く。v.load() は呼ばない（iOS 17.4 で blob の動画の知らせが来なくなる）。
+   */
+  function openVideo(v, url, job) {
+    const play = () => { const p = v.play(); if (p && p.catch) p.catch(() => {}); };   // 返事が来ないことがあるので待たない
+    return new Promise((resolve, reject) => {
+      const t0 = Date.now();
+      const end = (err) => {
+        clearInterval(timer);
+        $("vidPlay").hidden = true;
+        $("vidPlay").onclick = null;
+        v.pause();
+        if (err) reject(err); else resolve();
+      };
+      const timer = setInterval(() => {
+        if (job.stop) end();
+        else if (v.error) end(new Error("この動画は、このブラウザでは読めません（形式が違うかもしれません）"));
+        else if (v.readyState >= 2 && v.videoWidth) end();
+        else if (Date.now() - t0 > 60000) end(new Error("動画の返事がありません（読み込みの段階 " + v.readyState + "）。もう一度選び直すか、短い動画で試してください"));
+        else if (Date.now() - t0 > 5000 && $("vidPlay").hidden) {
+          $("vidPlay").hidden = false;
+          $("vidMsg").textContent = "🎥 動画がまだ開きません。「▶️ 押して動画を開く」を押してください";
+        }
+      }, 100);
+      $("vidPlay").onclick = play;
+      v.src = url;
+      play();
+    });
+  }
   async function takeVideo(file) {
     const job = { stop: false };
     vidJob = job;
@@ -260,15 +292,10 @@
     v.playsInline = true;
     v.setAttribute("playsinline", "");
     v.preload = "auto";
+    $("vidView").replaceChildren(v);   // ページに置いて見せる（置かない動画は読み込みを後回しにされることがある）
     try {
-      await new Promise((resolve, reject) => {
-        const to = setTimeout(() => reject(new Error("動画の返事がありません")), 20000);
-        v.onloadeddata = () => { clearTimeout(to); resolve(); };
-        v.onerror = () => { clearTimeout(to); reject(new Error("この動画は、このブラウザでは読めません（形式が違うかもしれません）")); };
-        v.src = url;
-      });
-      // iPhone の Safari は、一度再生しないとこまを描かないことがある。音なしで再生してすぐ止める
-      try { await v.play(); v.pause(); } catch (e) { /* 再生できなくても、こまの移動で読めることが多い */ }
+      await openVideo(v, url, job);
+      if (job.stop) return;   // 開く前に「ここまでにする」を押した
       const vw = v.videoWidth, vh = v.videoHeight;
       if (!vw || !vh) throw new Error("動画の大きさが分かりませんでした");
       const times = C.videoTimes(v.duration);
@@ -309,6 +336,7 @@
     } finally {
       v.removeAttribute("src");
       try { v.load(); } catch (e) { /* 捨てるだけ */ }
+      v.remove();
       URL.revokeObjectURL(url);
       vidJob = null;
       $("vidBox").hidden = true;
