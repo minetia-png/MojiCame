@@ -323,12 +323,25 @@
       const big = document.createElement("canvas");
       big.width = Math.max(1, Math.round(vw * k)); big.height = Math.max(1, Math.round(vh * k));
       const bg = big.getContext("2d");
+      const box = C.sharpBox(vw, vh);
+      const probe = document.createElement("canvas");
+      probe.width = box.w; probe.height = box.h;
+      const pg = probe.getContext("2d", { willReadFrequently: true });
       for (let i = 0; i < take.length; i++) {
-        $("vidMsg").textContent = "📸 ページを写真にしています… " + (i + 1) + " / " + take.length;
-        await seekTo(v, take[i].t);
-        bg.fillStyle = "#fff";
-        bg.fillRect(0, 0, big.width, big.height);
-        bg.drawImage(v, 0, 0, big.width, big.height);
+        if (!job.stop) $("vidMsg").textContent = "📸 ピントの合ったこまを選んでいます… " + (i + 1) + " / " + take.length;
+        // 小さな絵では細かい字のピントの差が見えないので、元の大きさ（まん中）で比べ、いちばんくっきりしたこまを残す（#194）
+        let best = -1;
+        for (const t of take[i].cand) {
+          if (best >= 0 && job.stop) break;   // 「ここまでにする」を押したら、見直さずに 1 つ目のこまで写真にする
+          await seekTo(v, t);
+          pg.drawImage(v, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
+          const s = C.sharpness(C.toGray(pg.getImageData(0, 0, box.w, box.h).data, box.w, box.h), box.w, box.h);
+          if (s <= best) continue;
+          best = s;
+          bg.fillStyle = "#fff";
+          bg.fillRect(0, 0, big.width, big.height);
+          bg.drawImage(v, 0, 0, big.width, big.height);
+        }
         const b = await new Promise((resolve, reject) => big.toBlob((x) => (x ? resolve(x) : reject(new Error("こまを写真にできませんでした"))), "image/jpeg", 0.88));
         staged.push({ id: C.newId(), blob: b, url: URL.createObjectURL(b), src: "video" });
       }
@@ -336,7 +349,7 @@
       const cutLen = +v.duration > C.VIDEO_MAX_SEC ? "動画は頭の " + Math.round(C.VIDEO_MAX_SEC / 60) + " 分だけを見ました。" : "";
       $("readErr").textContent = !pages.length ? "動画の中に、止まって映っているページが見つかりませんでした。1 ページずつ 1 秒ほど止めて撮るか、「見分け方」を「あらく」にしてください"
         : pages.length > take.length ? "写真は " + C.MAX_STAGE + " 枚までなので、見つけた " + pages.length + " ページのうち " + take.length + " ページだけを置きました" : "";
-      $("readMsg").textContent = take.length ? "🎥 動画から " + take.length + " ページを取り出しました。" + cutLen + "同じページ・要らないページは ✕ で外してから「読み取る」を押してください（動画は送りません）" : cutLen;
+      $("readMsg").textContent = take.length ? "🎥 動画から " + take.length + " ページを取り出しました（動画の大きさ " + vw + "×" + vh + "）。" + (Math.max(vw, vh) < C.VIDEO_GOOD_SIDE ? "⚠️ 細かい字には粗い動画です。紙に近づけるか、📷 で写真を撮ると読みやすくなります。" : "") + cutLen + "写真を押すと大きく見られます。ぼけたページ・同じページ・要らないページは ✕ で外してから「読み取る」を押してください（動画は送りません）" : cutLen;
     } finally {
       v.removeAttribute("src");
       try { v.load(); } catch (e) { /* 捨てるだけ */ }

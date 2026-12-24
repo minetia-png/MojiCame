@@ -10,7 +10,7 @@
   const M = typeof module !== "undefined" && module.exports ? require("./claude_models.js") : root.CL_CLAUDE;
 
   // アプリのバージョン。sw.js の VERSION と同じ文字にする（テストで確かめる）。中身を変えたら両方を上げる。
-  const APP_VERSION = "crypto_lab_mojicame-v12";
+  const APP_VERSION = "crypto_lab_mojicame-v13";
   function parseSwVersion(text) {
     const m = /const VERSION = "([^"]+)"/.exec(String(text || ""));
     return m ? m[1] : null;
@@ -476,7 +476,7 @@
 
   // ---- 動画からページを取り出す（#181）----
   // 動画そのものは AI に送らない。この端末で動画を 1/3 秒ごとに小さな白黒の絵（幅 160px）にして見比べ、
-  // 「しばらく止まっていた所」（ページを開いて構えている間）ごとに、いちばんくっきりした 1 こまだけを選ぶ。
+  // 「しばらく止まっていた所」（ページを開いて構えている間）を見つけ、その間の 6 こままでを元の大きさで見直して、いちばんくっきりした 1 こまだけを選ぶ。
   // めくっている間（大きく動く所）・暗い所や手で隠れて何も無い所は捨て、続けて同じページが選ばれたら 1 つにまとめる。
   // 選んだこまだけを写真にして皿に置き、ふつうの写真と同じく 4 枚ずつ送る（送る枚数がページの数になる）。
   // しきい値は、白黒 0〜255 の明るさの差の平均（明るさの平均をそろえてから比べる）。本物の動画で合わせてはいない。
@@ -486,7 +486,10 @@
   const VIDEO_SENS = [["normal", "ふつう"], ["fine", "こまかく（似たページが続く本）"], ["rough", "あらく（手ぶれが多い）"]];
   const SENS = { normal: { still: 6, same: 8 }, fine: { still: 5, same: 4 }, rough: { still: 9, same: 12 } };
   const MIN_RUN = 2;             // 止まっていたと見る、続けて似ているこまの数（2 こま ≒ 2/3 秒）
-  const MIN_STD = 8;             // 明るさのばらつきがこれより小さいこまは、何も写っていないと見る
+  const MAX_CAND = 6;            // 1 ページにつき、元の大きさで見直すこまの数（#194）
+  const SHARP_SIDE = 1200;       // 元の大きさで見直す所の一辺（px）
+  const VIDEO_GOOD_SIDE = 1900;  // 動画の長い辺がこれより小さいと、細かい字には粗いと知らせる（1920×1080 は知らせない）
+  const MIN_STD = 8;            // 明るさのばらつきがこれより小さいこまは、何も写っていないと見る
 
   /** RGBA の並び（canvas の getImageData）を白黒（0〜255）にする。 */
   function toGray(rgba, w, h) {
@@ -535,7 +538,23 @@
     }
     return best === Infinity ? 0 : best;
   }
-  /** 動画のこまを順に push(t 秒, 白黒の絵, 幅, 高さ) し、done() で選んだページ [{ t, sharp }] を受け取る。sens は VIDEO_SENS の id。 */
+  /** 見直す時刻を n 個まで選ぶ。頭は t（小さな絵でいちばんくっきりしたこま）、残りは止まっていた間から同じ間隔で。 */
+  function spreadTimes(ts, t, n) {
+    const o = ts.filter((x) => x !== t), m = Math.max(1, n - 1);
+    if (o.length <= m) return [t, ...o];
+    const out = [t];
+    for (let i = 0; i < m; i++) out.push(o[m === 1 ? 0 : Math.round(i * (o.length - 1) / (m - 1))]);
+    return out;
+  }
+  /** くっきり具合を元の大きさで見る所（まん中の、縦横それぞれ SHARP_SIDE px まで）。 */
+  function sharpBox(w, h) {
+    const bw = Math.min(w, SHARP_SIDE), bh = Math.min(h, SHARP_SIDE);
+    return { x: (w - bw) >> 1, y: (h - bh) >> 1, w: bw, h: bh };
+  }
+  /**
+   * 動画のこまを順に push(t 秒, 白黒の絵, 幅, 高さ) し、done() で選んだページ [{ t, sharp, cand }] を受け取る。sens は VIDEO_SENS の id。
+   * cand は見直す時刻の並び。幅 160px の絵では細かい字のピントの差が見えないので、受け取った側が元の大きさで比べて 1 つに決める（#194）。
+   */
   function createPageFinder(sens) {
     const k = SENS[sens] || SENS.normal;
     const pages = [];
@@ -545,8 +564,10 @@
         const b = run.best;
         if (last && frameDiff(last.g, b.g, b.w, b.h, 3) <= k.same) {
           // 同じページを、めくらずに構え直しただけ。くっきりした方を残す
-          if (b.sharp > pages[pages.length - 1].sharp) { pages[pages.length - 1] = { t: b.t, sharp: b.sharp }; last = b; }
-        } else { pages.push({ t: b.t, sharp: b.sharp }); last = b; }
+          const p = pages[pages.length - 1];
+          p.ts = p.ts.concat(run.ts);
+          if (b.sharp > p.sharp) { p.t = b.t; p.sharp = b.sharp; last = b; }
+        } else { pages.push({ t: b.t, sharp: b.sharp, ts: run.ts }); last = b; }
       }
       run = null;
     }
@@ -556,12 +577,13 @@
         const f = { t, g: sm.g, w: sm.w, h: sm.h, sharp: sharpness(gray, w, h), std: meanStd(sm.g).std };
         if (prev && run && frameDiff(prev.g, f.g, f.w, f.h, 1) <= k.still) {
           run.n++;
+          run.ts.push(t);
           if (f.sharp > run.best.sharp) run.best = f;
-        } else { close(); run = { n: 1, best: f }; }
+        } else { close(); run = { n: 1, best: f, ts: [t] }; }
         prev = f;
       },
       count() { return pages.length + (run && run.n >= MIN_RUN ? 1 : 0); },
-      done() { close(); prev = null; return pages.slice(); }
+      done() { close(); prev = null; return pages.map((p) => ({ t: p.t, sharp: p.sharp, cand: spreadTimes(p.ts, p.t, MAX_CAND) })); }
     };
   }
   /** 見比べる時刻の並び（0 秒から VIDEO_STEP ごと。長さが分からない・0 なら空）。 */
@@ -596,7 +618,7 @@
     splitTop, normIngredient, normIngredients, ingredientLine, fieldView,
     recordTitle, recordDate, localDate, sortRecords, recordText, searchRecords,
     toJson, toCsv, toText, recordMeta, csvCell, fileName, esc, PRICES, costOf, usd, newId,
-    MAX_STAGE, VIDEO_STEP, VIDEO_MAX_SEC, SCAN_W, VIDEO_SENS, toGray, halfGray, sharpness, frameDiff, createPageFinder, videoTimes, chunks, normPart
+    MAX_STAGE, VIDEO_STEP, VIDEO_MAX_SEC, SCAN_W, VIDEO_SENS, toGray, halfGray, sharpness, frameDiff, spreadTimes, sharpBox, MAX_CAND, VIDEO_GOOD_SIDE, createPageFinder, videoTimes, chunks, normPart
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.CL_MOJI = api;
