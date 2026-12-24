@@ -5,6 +5,7 @@
 "use strict";
 (function () {
   const C = window.CL_MOJI;
+  const M = window.CL_CLAUDE;   // モデルの系統と版（claude_models.js）
   const $ = (id) => document.getElementById(id);
   const esc = C.esc;
 
@@ -63,7 +64,7 @@
   }
 
   // ---- 状態 ----
-  let settings = { apiKey: "", model: C.DEFAULT_MODEL };
+  let settings = { apiKey: "", model: C.DEFAULT_MODEL, modelV: M.MODEL_V };
   let spend = { usd: 0, calls: 0 };
   let records = [];
   let staged = [];         // よみとるの写真（まだ記録にしていない）: { id, blob, url, src }（src は動画から取り出したとき "video"。#181）
@@ -119,8 +120,11 @@
   }
 
   // ---- AI に送る ----
+  /** 送る時に使うモデルの版（系統を選んでいれば、いちばん新しい版）。 */
+  const pickModel = () => M.resolve(settings.model, settings.apiKey);
   async function callAi(o) {
-    const r = C.buildRequest(settings, o);
+    const model = o.model || await pickModel();   // 続きを頼む間も同じ版のまま（前の返事の考えは、同じモデルにしか返せない）
+    const r = C.buildRequest(Object.assign({}, settings, { model }), o);
     let res;
     try {
       res = await fetch(r.url, { method: "POST", headers: r.headers, body: JSON.stringify(r.body), credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
@@ -139,11 +143,11 @@
     return rep.text;
   }
   /** 写真（blob の並び）を読み取って、そろえた結果を返す。 */
-  async function readPhotos(blobs, kind, wish, part) {
+  async function readPhotos(blobs, kind, wish, part, model) {
     if (!settings.apiKey) throw new Error("🔑 先に ⚙️ 設定で API キーを入れてください");
     const images = [];
     for (const b of blobs) images.push({ media: "image/jpeg", data: await blobToBase64(await resize(b, C.IMAGE_SIDE, 0.85)) });
-    const text = await callAi({ system: C.SYSTEM, maxTokens: C.MAX_TOKENS, messages: [{ role: "user", content: C.readContent(images, kind, wish, part) }] });
+    const text = await callAi({ model, system: C.SYSTEM, maxTokens: C.MAX_TOKENS, messages: [{ role: "user", content: C.readContent(images, kind, wish, part) }] });
     return C.parseReply(text);
   }
 
@@ -367,7 +371,8 @@
         const batch = groups[gi];
         const part = groups.length > 1 ? { from, to: from + batch.length - 1, total } : null;
         step = groups.length > 1 ? (gi + 1) + " / " + groups.length + " 回目　" : "";
-        const result = await readPhotos(batch.map((s) => s.blob), kind, wish, part);
+        const model = await pickModel();
+        const result = await readPhotos(batch.map((s) => s.blob), kind, wish, part, model);
         const photoIds = [];
         for (const s of batch) {
           const ph = { id: C.newId(), blob: s.blob, at: Date.now() };
@@ -375,7 +380,7 @@
           urlCache.set(ph.id, s.url);
           photoIds.push(ph.id);
         }
-        const rec = { id: C.newId(), at: Date.now(), kind, wish: wish.trim(), model: settings.model, photoIds, result, memo: "" };
+        const rec = { id: C.newId(), at: Date.now(), kind, wish: wish.trim(), model, photoIds, result, memo: "" };
         if (batch.some((s) => s.src === "video")) rec.src = "video";
         if (part) rec.part = part;
         records.push(rec);
@@ -578,11 +583,12 @@
       const blobs = [];
       for (const id of rec.photoIds || []) { const p = await get("photos", id); if (p && p.blob) blobs.push(p.blob); }
       const kind = $("redoKind").value;
-      const result = await readPhotos(blobs, kind, rec.wish, rec.part);
+      const model = await pickModel();
+      const result = await readPhotos(blobs, kind, rec.wish, rec.part, model);
       if (!records.includes(rec)) return;   // 待つ間に消した記録は、書き戻さない（写真の無い記録が読み直しで戻ってくるため。#82）
       rec.result = result;
       rec.kind = kind;
-      rec.model = settings.model;
+      rec.model = model;
       rec.at = Date.now();
       await put("records", rec);
       await renderDetail();
@@ -671,7 +677,7 @@
   });
 
   // ---- 最新か確かめる（たびすけ・ゲーム工房と同じ形）----
-  const PAGE_FILES = ["./", "index.html", "core.js", "app.js", "style.css", "manifest.webmanifest", "icon.svg", "icon-maskable.svg"];
+  const PAGE_FILES = ["./", "index.html", "claude_models.js", "core.js", "app.js", "style.css", "manifest.webmanifest", "icon.svg", "icon-maskable.svg"];
   $("checkVer").addEventListener("click", async () => {
     const msg = $("verMsg");
     if (location.protocol === "file:") { msg.textContent = "📁 ファイルから開いているので確かめられません"; return; }
@@ -749,7 +755,7 @@
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});   // 写真を勝手に消されにくくする
     touchIcon();
     const s = await get("kv", "settings").catch(() => null);
-    if (s && typeof s === "object") settings = { apiKey: typeof s.apiKey === "string" ? s.apiKey : "", model: C.validModel(s.model) ? s.model : C.DEFAULT_MODEL };
+    if (s && typeof s === "object") settings = { apiKey: typeof s.apiKey === "string" ? s.apiKey : "", model: M.loadModel(s), modelV: M.MODEL_V };
     const sp = await get("kv", "spend").catch(() => null);
     if (sp && typeof sp === "object") spend = { usd: +sp.usd || 0, calls: +sp.calls || 0 };
     records = ((await all("records").catch(() => [])) || []).filter((r) => r && r.result).map((r) => ({ ...r, result: C.normResult(r.result) }));
