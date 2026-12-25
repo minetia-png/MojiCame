@@ -10,7 +10,7 @@
   const M = typeof module !== "undefined" && module.exports ? require("./claude_models.js") : root.CL_CLAUDE;
 
   // アプリのバージョン。sw.js の VERSION と同じ文字にする（テストで確かめる）。中身を変えたら両方を上げる。
-  const APP_VERSION = "crypto_lab_mojicame-v13";
+  const APP_VERSION = "crypto_lab_mojicame-v14";
   function parseSwVersion(text) {
     const m = /const VERSION = "([^"]+)"/.exec(String(text || ""));
     return m ? m[1] : null;
@@ -26,7 +26,8 @@
   const MAX_TOKENS = 12000;
   const MAX_IMAGES = 4;          // 1 回に送る写真（長いレシートを分けて撮る・メニューの複数ページ）
   const MAX_STAGE = 40;          // よみとるの皿に置ける写真（動画から取り出したページを含む）。4 枚を超えたら 4 枚ずつに分けて読み取る（#181）
-  const IMAGE_SIDE = 1568;       // 送る写真の長い辺（px）。これより大きいと API の側で縮められる
+  const IMAGE_SIDE = 1568;       // 送る写真の長い辺（px）。動画のページは縮めずに送る（新しいモデルは 2576px まで縮めずに読む。#194）
+  const MAX_MORE = 2;            // 動画の 1 ページに添える「補うこま」の数（#194）。4 ページ × 3 こま = 12 枚で、API の決まりが厳しくなる 20 枚より少ない
   const MAX_WISH = 1000;
   const DEFAULT_MODEL = M.DEFAULT_LINE;
   const MODELS = [
@@ -123,16 +124,30 @@
     "- 画面の文は写っている言葉のまま。summary と warnings は日本語。"
   ].join("\n");
 
-  /** 送る中身。images は { media: "image/jpeg", data: base64 } の並び。kind は選んだ種類、wish は利用者が書いた「ほしい情報」。
-   *  part は 4 枚を超える写真を分けて読むときの { from, to, total }（何枚目から何枚目か。#181）。 */
+  // 動画の補うこまがあるときだけ足す頼み方（#194）。補うのは別のこまに写っている字だけで、写っていない字は作らせない
+  const MORE_NOTE = [
+    "「補うこま」は、同じ番号の写真と同じページを、動画の別の瞬間から取り出したものです。次のように使ってください。",
+    "- 同じ番号の写真を元に読み、ぼけ・ぶれ・光の反射・指や影・端の切れで読めない所は、補うこまの同じ場所を見て補う。",
+    "- 補うこまは新しいページとして数えない。同じ文を 2 回書かない。「―― 写真 N ――」の行も増やさない。",
+    "- こまによって違う字に見えるときは、いちばんはっきり写っているこまを採り、どこで迷ったかを warnings に書く。",
+    "- どのこまでも読めない所は、前後の文から推し量って埋めず、（読めない）と書いて warnings にも書く。",
+    "- 補うこまに別のページが写っていたら、そのこまは使わない。"
+  ].join("\n");
+
+  /** 送る中身。images は { media: "image/jpeg", data: base64, more: [{ media, data }] } の並び（more は動画の補うこま。無くてよい）。
+   *  kind は選んだ種類、wish は利用者が書いた「ほしい情報」。part は 4 枚を超える写真を分けて読むときの { from, to, total }（何枚目から何枚目か。#181）。 */
   function readContent(images, kind, wish, part) {
     if (!Array.isArray(images) || !images.length) throw new Error("写真がありません（📷 で撮るか、🖼️ で読み込んでください）");
     if (images.length > MAX_IMAGES) throw new Error("写真は 1 回に " + MAX_IMAGES + " 枚までです");
+    const block = (im) => ({ type: "image", source: { type: "base64", media_type: im.media || "image/jpeg", data: im.data } });
+    const moreOf = (im) => (Array.isArray(im.more) ? im.more.slice(0, MAX_MORE) : []);
     const content = images.map((im, i) => [
       { type: "text", text: "写真 " + (i + 1) + " / " + images.length },
-      { type: "image", source: { type: "base64", media_type: im.media || "image/jpeg", data: im.data } }
+      block(im),
+      ...moreOf(im).flatMap((x, k) => [{ type: "text", text: "写真 " + (i + 1) + " の補うこま " + (k + 1) + "（写真 " + (i + 1) + " と同じページ）" }, block(x)])
     ]).flat();
     const lines = [];
+    if (images.some((im) => moreOf(im).length)) lines.push(MORE_NOTE);
     lines.push(kind && kind !== "auto" && KIND_IDS.includes(kind) ? "写真の種類: " + findKind(kind)[1] + "（kind は " + kind + "）" : "写真の種類: おまかせ（見て kind を決めてください）");
     const w = String(wish || "").trim().slice(0, MAX_WISH);
     if (w) lines.push("利用者がとくにほしい情報（形はそのままで、この情報を漏らさず入れる）: " + w);
@@ -438,6 +453,11 @@
     if (r.text) { sec("全文"); L.push(r.text); }
     return L.join("\n") + "\n";
   }
+  /** 記録の写真 1 枚に添えた、補うこまの写真の id の並び（rec.more = { 写真の id: [id] }。前の記録・ふつうの写真は空。#194）。 */
+  function moreIds(rec, id) {
+    const m = rec && rec.more;
+    return m && typeof m === "object" && Array.isArray(m[id]) ? m[id] : [];
+  }
   /** 記録の読み取りの情報（写真の中身でなく、いつ・どのモデルで・何枚を・何を頼んで読んだか）。無いものは出さない（#124）。 */
   function recordMeta(rec) {
     rec = rec || {};
@@ -448,7 +468,8 @@
     }
     if (rec.model) out.push(["モデル", String(rec.model)]);
     const n = (rec.photoIds || []).length;
-    if (n) out.push(["写真", n + " 枚" + (rec.src === "video" ? "（動画から取り出した）" : "")]);
+    const more = (rec.photoIds || []).reduce((s, id) => s + moreIds(rec, id).length, 0);
+    if (n) out.push(["写真", n + " 枚" + (rec.src === "video" ? "（動画から取り出した" + (more ? "。補うこま " + more + " 枚" : "") + "）" : "")]);
     const p = normPart(rec.part);
     if (p) out.push(["分けた読み取り", "全 " + p.total + " 枚のうち " + p.from + "〜" + p.to + " 枚目"]);
     if (rec.kind && KIND_IDS.includes(rec.kind)) out.push(["選んだ種類", findKind(rec.kind)[1]]);
@@ -476,7 +497,7 @@
 
   // ---- 動画からページを取り出す（#181）----
   // 動画そのものは AI に送らない。この端末で動画を 1/3 秒ごとに小さな白黒の絵（幅 160px）にして見比べ、
-  // 「しばらく止まっていた所」（ページを開いて構えている間）を見つけ、その間の 6 こままでを元の大きさで見直して、いちばんくっきりした 1 こまだけを選ぶ。
+  // 「しばらく止まっていた所」（ページを開いて構えている間）を見つけ、その間の 6 こままでを元の大きさで見直して、いちばんくっきりした 1 こまを選ぶ（読めない所を補うこまを 2 つまで添える。#194）。
   // めくっている間（大きく動く所）・暗い所や手で隠れて何も無い所は捨て、続けて同じページが選ばれたら 1 つにまとめる。
   // 選んだこまだけを写真にして皿に置き、ふつうの写真と同じく 4 枚ずつ送る（送る枚数がページの数になる）。
   // しきい値は、白黒 0〜255 の明るさの差の平均（明るさの平均をそろえてから比べる）。本物の動画で合わせてはいない。
@@ -488,6 +509,8 @@
   const MIN_RUN = 2;             // 止まっていたと見る、続けて似ているこまの数（2 こま ≒ 2/3 秒）
   const MAX_CAND = 6;            // 1 ページにつき、元の大きさで見直すこまの数（#194）
   const SHARP_SIDE = 1200;       // 元の大きさで見直す所の一辺（px）
+  const SHARP_GRID = 6;          // 補うこまを選ぶとき、こまを縦横いくつの升目に分けて比べるか（#194）
+  const VIDEO_MORE = [["on", "3 こままで（読めない所を別のこまで補う）"], ["off", "1 こまだけ（AI の使用量を減らす）"]];
   const VIDEO_GOOD_SIDE = 1900;  // 動画の長い辺がこれより小さいと、細かい字には粗いと知らせる（1920×1080 は知らせない）
   const MIN_STD = 8;            // 明るさのばらつきがこれより小さいこまは、何も写っていないと見る
 
@@ -521,6 +544,35 @@
       n++;
     }
     return n ? s / n : 0;
+  }
+  /** 絵を n × n の升目に分けた、升目ごとのくっきり具合。ページのどこがぼけている・隠れているかの目安（#194）。 */
+  function gridSharp(g, w, h, n) {
+    const sum = new Array(n * n).fill(0), cnt = new Array(n * n).fill(0);
+    for (let y = 1; y < h; y++) {
+      const row = Math.floor(y * n / h) * n;
+      for (let x = 1; x < w; x++) {
+        const i = y * w + x, c = row + Math.floor(x * n / w);
+        sum[c] += Math.abs(g[i] - g[i - 1]) + Math.abs(g[i] - g[i - w]);
+        cnt[c]++;
+      }
+    }
+    return sum.map((s, c) => (cnt[c] ? s / cnt[c] : 0));
+  }
+  /** 補うこまを max 個まで選ぶ（grids の番号の並び）。main と、もう選んだこまの弱い升目を、いちばん多く補えるものから。どの升目も補えないこまは選ばない。 */
+  function pickMore(grids, main, max) {
+    const have = grids[main].slice(), out = [];
+    while (out.length < max) {
+      let best = -1, gain = 0;
+      grids.forEach((g, i) => {
+        if (i === main || out.includes(i)) return;
+        const s = g.reduce((a, v, c) => a + Math.max(0, v - have[c]), 0);
+        if (s > gain) { gain = s; best = i; }
+      });
+      if (best < 0) break;
+      out.push(best);
+      grids[best].forEach((v, c) => { if (v > have[c]) have[c] = v; });
+    }
+    return out;
   }
   /** 2 つの絵の違い（明るさの平均をそろえた差の平均）。shift 画素までずらした中でいちばん小さい値（少しの手ぶれを違いに数えない）。 */
   function frameDiff(a, b, w, h, shift) {
@@ -618,7 +670,7 @@
     splitTop, normIngredient, normIngredients, ingredientLine, fieldView,
     recordTitle, recordDate, localDate, sortRecords, recordText, searchRecords,
     toJson, toCsv, toText, recordMeta, csvCell, fileName, esc, PRICES, costOf, usd, newId,
-    MAX_STAGE, VIDEO_STEP, VIDEO_MAX_SEC, SCAN_W, VIDEO_SENS, toGray, halfGray, sharpness, frameDiff, spreadTimes, sharpBox, MAX_CAND, VIDEO_GOOD_SIDE, createPageFinder, videoTimes, chunks, normPart
+    MAX_STAGE, VIDEO_STEP, VIDEO_MAX_SEC, SCAN_W, VIDEO_SENS, toGray, halfGray, sharpness, frameDiff, spreadTimes, sharpBox, MAX_CAND, MAX_MORE, SHARP_GRID, VIDEO_MORE, gridSharp, pickMore, moreIds, VIDEO_GOOD_SIDE, createPageFinder, videoTimes, chunks, normPart
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.CL_MOJI = api;
